@@ -50,7 +50,7 @@ const flowPartSchema = z.looseObject({
 const deviceUdidSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
 const attributionFields = {
   owner_client: z.string().nullish(), owner_task: z.string().nullish(),
-  device_udid: deviceUdidSchema.nullish(), attribution: z.enum(['device', 'claim', 'ambiguous', 'unknown']).optional(),
+  device_udid: deviceUdidSchema.nullish(), attribution: z.enum(['app', 'device', 'claim', 'ambiguous', 'unknown']).optional(),
 };
 const flowSummarySchema = z.looseObject({
   ...attributionFields,
@@ -544,7 +544,7 @@ export const MCP_TOOLS = Object.freeze([
   tool('set_proxy_routing', 'Set your agent/task routing claim. PAC serves the union of all active claims; default duration is one hour.', setRoutingSchema, OPEN_MUTATE, { longRunning: true }),
   tool('clear_proxy_routing', 'Clear only your routing claim. Other agents keep routing active. Explicit scope all clears every claim.', { network_service: z.string().optional(), scope: z.enum(['mine', 'all']).optional() }, MUTATE, { longRunning: true }),
   tool('trust_ca_on_simulators', 'Import the proxy CA on every currently booted iOS Simulator.', {}, ADD, { longRunning: true }),
-  tool('setup_simulator_certificate', 'Preflight Xcode and import the proxy CA on selected Simulators without erasing devices or resetting keychains.', {
+  tool('setup_simulator_certificate', 'Preflight Xcode and import the proxy CA on selected Simulators without erasing devices or resetting keychains. Relaunches only bundle_id when given; restart_apps=true without bundle_id relaunches every running app on the targeted Simulators.', {
     force: z.boolean().optional(),
     scope: z.enum(['booted', 'all_available']).optional(),
     device_ids: z.array(z.string().min(1)).max(50).optional(),
@@ -553,7 +553,7 @@ export const MCP_TOOLS = Object.freeze([
     restart_apps: z.boolean().optional(),
     bundle_id: z.string().optional(),
   }, ADD, { longRunning: true }),
-  tool('setup_xcode_preview_certificate', 'Feature-detect Xcode Preview device sets and import the proxy CA. Preview device-set layout is not a stable Apple API.', {
+  tool('setup_xcode_preview_certificate', 'Feature-detect Xcode Preview device sets and import the proxy CA. Preview device-set layout is not a stable Apple API. Relaunches only bundle_id when given.', {
     scope: z.enum(['booted', 'all_available']).optional(),
     preview_device_set: z.string().optional(),
     developer_dir: z.string().optional(),
@@ -972,6 +972,12 @@ function requestMeta(toolName, args = {}) {
 }
 
 function successSummary(name, value) {
+  // The call ran, but its own result reports a failure (for example a TLS
+  // verification that did not pass). Never describe that as a success.
+  if (value && typeof value === 'object' && value.ok === false) {
+    const detail = value.code ?? value.status ?? value.error?.code ?? value.reason;
+    return `${name} ran but reported a failure${detail ? ` (${detail})` : ''}; inspect data.`;
+  }
   if (name === 'get_version') return `${value?.name ?? 'proxyfan'} v${value?.version ?? 'unknown'} (${value?.mode ?? 'unknown'} mode).`;
   if (name === 'get_proxy_status') return `Proxy is ${value?.running ? 'running' : 'stopped'}; recording is ${value?.recording ? 'on' : 'off'}.`;
   if (name === 'get_flows' || name === 'filter_flows') return `Returned ${value?.flows?.length ?? 0} captured flow(s).`;
@@ -1038,6 +1044,7 @@ function successWarnings(name, data) {
       ? warning
       : String(warning?.message ?? warning?.code ?? 'Unspecified warning'))
     : [];
+  if (data && typeof data === 'object' && data.ok === false) warnings.push('The tool ran, but its result reports ok=false. Read data before continuing.');
   if (name === 'create_network_condition') warnings.push('Network conditions are request-level latency/failure simulation, not packet-level bandwidth shaping.');
   if (name === 'setup_xcode_preview_certificate') warnings.push('Xcode Preview device-set discovery is feature-detected because Apple does not publish a stable device-set API.');
   if (name === 'start_device_onboarding') warnings.push('Installing and trusting the CA on a physical Apple device still requires confirmation in Settings.');

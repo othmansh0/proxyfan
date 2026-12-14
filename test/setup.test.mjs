@@ -76,8 +76,16 @@ test('chat onboarding does not infer broad interception permission from an API U
   const state = { running: true, recording: true, routing_active: false };
   const result = gettingStarted({ url: 'https://api.example.com' }, state);
   assert.equal(result.default_capture_scope, 'app');
-  assert.deepEqual(result.next_calls, [{ tool: 'get_flows', arguments: { host: 'api.example.com', limit: 20 } }]);
+  // A running daemon proxy is not app capture: offer to pick the app instead
+  // of reading flows that nothing routes.
+  assert.deepEqual(result.next_calls, [{ tool: 'list_simulator_apps', arguments: {} }]);
+  assert.equal(result.stage, 'app_capture_not_started');
   assert.ok(result.setup_questions.length);
+  const capturing = gettingStarted({ url: 'https://api.example.com' }, { ...state, app_gateway: { coverage_degraded: false },
+    capture_scope: { mode: 'app', bundle_id: 'com.example.demo', device_id: 'sim' } });
+  assert.deepEqual(capturing.next_calls, [{ tool: 'get_flows', arguments: { host: 'api.example.com', limit: 20 } }]);
+  const chosen = gettingStarted({ udid: 'sim', bundle_id: 'com.example.demo' }, state);
+  assert.deepEqual(chosen.next_calls.map(c => c.tool), ['list_simulator_apps', 'start_app_capture']);
   const domains = gettingStarted({ url: 'https://api.example.com', capture_scope: 'domains' }, state);
   assert.equal(domains.next_calls.at(-1).arguments.domains[0], 'api.example.com');
 });

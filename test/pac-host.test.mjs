@@ -53,8 +53,12 @@ test('host unions live claims and legacy domains, preserves escaping and loopbac
 test('host is DIRECT without domains and fails closed on corrupt claims or state', async t => {
   const f = await fixture(t);
   assert.equal(resolvePac(await (await f.get()).text(), 'api.example'), 'DIRECT');
+  // Single-owner routing records its proxy port; once stop_proxy clears it the
+  // host must not fall back to the daemon port (that would be broad capture).
   await f.state({ routing_active: true, domains: ['api.example'] }); f.advance();
-  assert.match(resolvePac(await (await f.get()).text(), 'api.example'), /PROXY/);
+  assert.equal(resolvePac(await (await f.get()).text(), 'api.example'), 'DIRECT');
+  await f.state({ routing_active: true, domains: ['api.example'], proxy_port: 9876 }); f.advance();
+  assert.match(resolvePac(await (await f.get()).text(), 'api.example'), /PROXY 127\.0\.0\.1:9876/);
   await f.corruptClaims(); f.advance();
   assert.equal(resolvePac(await (await f.get()).text(), 'api.example'), 'DIRECT');
   await f.claimsStore.removeAllClaims();

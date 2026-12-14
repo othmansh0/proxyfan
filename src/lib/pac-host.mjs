@@ -15,20 +15,37 @@ export function createPacHost({ port = 8081, host = '127.0.0.1', directory = STA
   }, now = Date.now,
 } = {}) {
   if (host !== '127.0.0.1') throw new Error('PAC host must bind to loopback');
-  let server = null, actualPort = null, cached = null, expires = 0, pending;
+  let server = null, actualPort = null, cached = null, expires = 0, cachedStamp = null, pending;
   const direct = buildPacText([], '127.0.0.1', 8080);
+  // Routing changes rewrite these files atomically. Their identity is part of
+  // the cache key: the daemon's own pre-routing probe fetches the PAC just
+  // before writing new state, and macOS fetches it right after routing turns
+  // on, so a time-only cache served that first fetch a stale DIRECT body.
+  const stamp = async () => (await Promise.all(['state.json', 'routing-claims.json'].map(name =>
+    fs.stat(path.join(directory, name), { bigint: true }).then(s => `${s.ino}:${s.mtimeNs}:${s.size}`, () => '-')))).join('|');
   async function body() {
     const at = Number(now());
-    if (cached !== null && at < expires) return cached;
+    const current = await stamp();
+    if (cached !== null && at < expires && current === cachedStamp) return cached;
     if (pending) return pending;
     pending = (async () => {
+      cachedStamp = current;
       let nextExpiry = at + 500;
       try {
         const [claims, state] = await Promise.all([claimsStore.listClaims({ now: at }), readState()]);
         if (claims.corrupt) throw new Error('Corrupt routing claims');
         const live = claims.filter(c => Date.parse(c.expires_at) > at);
         const domains = unionDomains(live);
-        if (state?.routing_active && state.routing_mode !== 'claims') domains.push(...(state.domains ?? []));
+        // Single-owner routing (app capture, legacy start_proxy) carries its own
+        // lease. Serve DIRECT once it lapses, even if the daemon never clears it.
+        const leaseEnd = Date.parse(state?.routing_expires_at ?? '');
+        const leaseLive = !Number.isFinite(leaseEnd) || leaseEnd > at;
+        // Single-owner routing targets the proxy recorded when it was applied;
+        // after stop_proxy (proxy_port null) it must not fall back to a port.
+        if (state?.routing_active && state.routing_mode !== 'claims' && leaseLive && state.proxy_port != null) {
+          domains.push(...(state.domains ?? []));
+          if (Number.isFinite(leaseEnd)) nextExpiry = Math.min(nextExpiry, leaseEnd);
+        }
         const proxyPort = state?.proxy_port ?? state?.daemon_proxy_port ?? 8080;
         if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) throw new Error('Invalid proxy port');
         cached = buildPacText([...new Set(domains)], '127.0.0.1', proxyPort);
@@ -75,7 +92,7 @@ export function createPacHost({ port = 8081, host = '127.0.0.1', directory = STA
 }
 
 export class ExternalPacServer {
-  constructor() { this.port = null; this.server = null; this.leaseTimer = null; }
+  constructor({ log = logLine } = {}) { this.port = null; this.server = null; this.leaseTimer = null; this.log = log; }
   async start(port) {
     const existing = await fetchExistingPac(port, { maxBytes: 128 * 1024 });
     if (existing?.status !== 200 || !existing.matches ||
@@ -85,9 +102,18 @@ export class ExternalPacServer {
     this.port = port;
     return port;
   }
-  async stop() { this.port = null; }
+  async stop() { clearTimeout(this.leaseTimer); this.leaseTimer = null; this.port = null; }
   setBody() {}
-  setLease() {}
+  // The guardian serves the PAC, but the daemon owns networksetup and must
+  // still restore it when a single-owner routing lease ends.
+  setLease(ms, restore) {
+    clearTimeout(this.leaseTimer);
+    this.leaseTimer = setTimeout(() => {
+      this.leaseTimer = null;
+      Promise.resolve().then(restore).catch((error) => this.log('daemon', 'routing lease cleanup failed', errorFields(error)));
+    }, ms);
+    this.leaseTimer.unref?.();
+  }
 }
 
 // Only launchd daemon mode opts in. Resolve the host on first routing use,

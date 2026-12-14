@@ -228,16 +228,23 @@ export async function setupSimulatorCertificates({
 } = {}) {
   const certificate = await inspectCertificate(cert_path);
   if (!certificate.ok) return { ok: false, certificate, results: [] };
-  const listed = await listSimulators({ scope, device_ids, developer_dir, device_set });
+  // Explicit device_ids are looked up regardless of state, so a shut-down or
+  // mistyped target is reported instead of silently filtered out.
+  const requested = device_ids?.length ? [...new Set(device_ids)] : null;
+  const listed = await listSimulators({ scope: requested ? 'all_available' : scope, device_ids, developer_dir, device_set });
   if (!listed.preflight.ok) return { ok: false, certificate, preflight: listed.preflight, results: [] };
+  const missing = requested ? requested.filter(id => !listed.simulators.some(sim => sim.udid === id)) : [];
   if (listed.simulators.length === 0) {
     return {
-      ok: true, certificate, preflight: listed.preflight, results: [],
-      skipped: scope === 'booted' ? 'No booted simulators found.' : 'No matching available simulators found.',
+      ok: !requested, certificate, preflight: listed.preflight,
+      results: missing.map(udid => ({ udid, status: 'not_found', certificate_imported: false,
+        recovery: 'No available Simulator has this UDID. Check list_simulator_apps or `xcrun simctl list devices`.' })),
+      skipped: requested ? 'None of the requested Simulators were found.' : scope === 'booted' ? 'No booted simulators found.' : 'No matching available simulators found.',
     };
   }
 
-  const results = [];
+  const results = missing.map(udid => ({ udid, status: 'not_found', certificate_imported: false,
+    recovery: 'No available Simulator has this UDID. Check list_simulator_apps or `xcrun simctl list devices`.' }));
   for (const sim of listed.simulators) {
     const initiallyBooted = sim.state === 'Booted';
     if (!initiallyBooted && !boot_shutdown) {
@@ -287,7 +294,7 @@ export async function setupSimulatorCertificates({
     }
   }
   return {
-    ok: results.every((r) => r.status !== 'failed'),
+    ok: results.every((r) => r.status !== 'failed' && r.status !== 'not_found' && !(requested && r.status === 'skipped_shutdown')),
     certificate,
     preflight: listed.preflight,
     results,

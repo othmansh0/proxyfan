@@ -28,8 +28,10 @@ test('global controls guard other live claims, force overrides and shutdown bypa
   let alive = true, stopped = 0;
   const engine = { recording: true, setRecording(enabled) { this.recording = enabled; return { recording: enabled }; }, stop: async () => { stopped++; }, isRunning: () => true };
   const tools = makeTools({ engine, pacServer: {}, clientRegistry: { isAlive: () => alive } });
-  for (const name of ['stop_proxy', 'toggle_recording', 'start_app_capture', 'restart_sim_apps', 'setup_simulator_certificate']) {
-    await assert.rejects(tools[name]({}, owner), e => e.code === 'OTHER_CLIENTS_ACTIVE' && e.details.other_clients_active === 1 && !e.message.includes('private-task'));
+  // Certificate setup only restarts apps (a global action) when asked to.
+  for (const [name, args] of [['stop_proxy', {}], ['toggle_recording', {}], ['start_app_capture', {}], ['restart_sim_apps', {}],
+    ['setup_simulator_certificate', { restart_apps: true }], ['setup_simulator_certificate', { bundle_id: 'com.example.app' }]]) {
+    await assert.rejects(tools[name](args, owner), e => e.code === 'OTHER_CLIENTS_ACTIVE' && e.details.other_clients_active === 1 && !e.message.includes('private-task'));
   }
   await assert.rejects(tools.start_proxy({ auto_setup: true }, owner), { code: 'OTHER_CLIENTS_ACTIVE' });
   await tools.stop_proxy({ force: true }, owner);

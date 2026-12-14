@@ -86,7 +86,19 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   clientRegistry, restartApps = restartSimApps,
   pacPort = PAC_PORT_DEFAULT, networkService, now = Date.now, setTimer, clearTimer,
   hostCertificateStatus = getHostCertificateStatus,
+  // Simulator side effects of start_app_capture; tests inject fakes.
+  appCaptureOps = {},
 }) {
+  const appOps = {
+    resolveApplication: resolveSimulatorApplication, trustDevices: trustCaOnSimulators,
+    verifyCertificate: undefined, restartApp: restartSimApps,
+    createClassifier: app => createAppClassifier({ appPath: app.appPath,
+      resolveAppPath: () => refreshSimulatorApplicationPath(app), verifyProcess: simulatorProcessVerifier(app) }),
+    ...appCaptureOps,
+  };
+  // App capture changes Mac routing through the same injected runner as claims.
+  const routingCommands = { ...(run ? { run } : {}),
+    select: service => select ? select(service) : pickActiveNetworkService(service) };
   const fakeTrust = fakeHostTrust(); // Test-only read-only status override, never certificate operations.
   if (fakeTrust) logLine('daemon', 'test-only fake host trust status active');
   const claims = createRoutingClaimsStore({ now });
@@ -94,11 +106,14 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   let routingOptions = {};
   let routingCache = null;
   const claimDetails = new Map();
+  // App-only capture owns the PAC exclusively ('*' -> gateway). Claim expiry,
+  // renewal or another client's clear must not rewrite or clear it meanwhile.
+  let appCaptureStarting = false;
   const routingController = () => controller ??= createRoutingController({ claims, pacServer,
     networkService, proxyPort: () => engine.port, pacPort: routingOptions.pac_port ?? pacPort,
     run, select: service => select ? select(routingOptions.network_service ?? service)
       : pickActiveNetworkService(routingOptions.network_service ?? service),
-    now, setTimer, clearTimer });
+    now, setTimer, clearTimer, paused: () => appCaptureStarting || Boolean(appGateway) });
   const owner = context => ({ client_id: context.client_id ?? LEGACY_CLIENT_ID, task_id: context.task_id ?? null });
   const owned = (claim, context) => claim.client_id === owner(context).client_id && claim.task_id === owner(context).task_id;
   engine.breakpointScope = createBreakpointScope({ listClaims: () => claims.listClaims(),
@@ -128,6 +143,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (!['mine', 'all'].includes(mode)) throw new Error('scope must be mine or all');
     const rows = mode === 'mine' ? (await claims.listClaims()).filter(c => c.client_id === client_id) : [];
     const devices = [...new Set(rows.flatMap(c => c.device_udids ?? []))];
+    // App-only capture stamps its flows with the selected Simulator. They
+    // belong to the agent(s) that started or joined it; a capture started
+    // without a client identity (the setup wizard) is shared.
+    if (mode === 'mine' && appScope && appCaptureVisibleTo(client_id) && !devices.includes(appScope.device_id)) devices.push(appScope.device_id);
     const domains = [...new Set(rows.flatMap(c => c.domains))];
     const hosts = domains.map(d => new RegExp('^' + d.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.') + '$', 'i'));
     return { mode, client_id, devices, domains, predicate: flow => mode === 'all' || flow.owner_client === client_id ||
@@ -267,6 +286,23 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   let simWatchStop = null;
   let appGateway = null;
   let appScope = null;
+  let appOwner = null; // { client_id, task_id } of the start_app_capture caller; null client_id = shared
+  const appParticipants = new Set();
+  const appCaptureVisibleTo = (clientId) => !appOwner?.client_id || appParticipants.has(clientId);
+  function installAppRoute(gateway, deviceId) {
+    const attribution = { owner_client: appOwner?.client_id ?? null, owner_task: appOwner?.task_id ?? null,
+      device_udid: deviceId, attribution: 'app' };
+    engine.appRoute = {
+      isRouted: port => gateway.isRouted(port),
+      attribution: () => ({ ...attribution }),
+      inScope: ruleOwner => !ruleOwner?.client_id || ruleOwner.client_id === LEGACY_CLIENT_ID || appCaptureVisibleTo(ruleOwner.client_id),
+    };
+  }
+  function resetAppCapture() {
+    appGateway = null; appScope = null; appOwner = null;
+    appParticipants.clear();
+    engine.appRoute = null;
+  }
   const simWatcherEvents = [];
   const onboardingPortal = new DeviceOnboardingPortal();
   const operatorUi = new OperatorUiServer({
@@ -520,9 +556,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       await patchState({ proxy_port: engine.port, setup_error: error.message });
       throw error;
     }
-    const restartReport = trust.trusted?.length
-      ? await restartForCaller(args, context)
-      : { restarted: [], skipped: 'certificate was not imported on a booted simulator' };
+    const restartReport = !trust.trusted?.length
+      ? { restarted: [], skipped: 'certificate was not imported on a booted simulator' }
+      : args.bundle_id ? await restartForCaller(args, context)
+        : { restarted: [], skipped: 'No bundle_id was given, so no apps were restarted. Relaunch the app under test, or pass bundle_id.' };
     const watcher = await start_sim_watcher({ interval: 5000 });
     return { ...started, auto_setup: true, host_certificate: hostCertificate, routing, trust, restart: restartReport, watcher };
   }
@@ -537,6 +574,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   async function start_app_capture(args = {}, context = {}) {
     await guardGlobal(args, context);
+    const caller = owner(context);
     if (engine.isRunning() && appScope?.bundle_id === args.bundle_id && appScope?.device_id === args.udid) {
       const state = await readState();
       let routing = null;
@@ -544,63 +582,106 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
         const applyRouting = () => applyPacRouting({ domains: ['*'], allowBroad: true,
           networkService: args.network_service ?? state?.network_service,
           pacPort: args.pac_port ?? state?.pac_port ?? PAC_PORT_DEFAULT,
-          proxyPort: appGateway.port, pacServer, durationSeconds: args.duration_seconds ?? 3600 });
+          proxyPort: appGateway.port, pacServer, durationSeconds: args.duration_seconds ?? 3600, ...routingCommands });
         if (state?.routing_active) routing = await applyRouting();
         else ({ routing } = await setupSimulatorRouting({
           certPath: await activeCaCertificate(), keyPath: engine.caKeyPath,
-          trust: (certPath) => trustCaOnSimulators(certPath, { device_ids: [args.udid] }), applyRouting,
+          trust: (certPath) => appOps.trustDevices(certPath, { device_ids: [args.udid] }), applyRouting,
+          ...(appOps.verifyCertificate ? { verify: appOps.verifyCertificate } : {}),
         }));
       }
+      if (caller.client_id !== LEGACY_CLIENT_ID) appParticipants.add(caller.client_id);
       return { status: 'capturing_app', scope: appScope, port: appGateway.port, reused: true,
         session: await engine.sessionStore.getSession(engine.sessionId),
         routing, routing_expires_at: routing?.expires_at ?? state?.routing_expires_at ?? null,
         next_actions: ['Existing capture was reused without restarting the app. Routing is renewed only when expired or duration_seconds is supplied. Inspect get_flows to verify the target request.'] };
     }
-    if (engine.isRunning()) throw Object.assign(new Error('Stop the current capture before starting app-only capture.'), {
-      code: 'CAPTURE_ALREADY_RUNNING', details: { capture_scope: appScope ?? { mode: 'domains' }, active_session_id: engine.sessionId },
-      recovery: ['Reuse the running capture with get_flows/get_flow_detail.', 'Only stop and replace capture when the shared change is intended.'],
+    if (appScope) throw Object.assign(new Error('Another app-only capture is active. Stop it before capturing a different app or Simulator.'), {
+      code: 'CAPTURE_ALREADY_RUNNING', details: { capture_scope: appScope, active_session_id: engine.sessionId },
+      recovery: ['Reuse the running capture with get_flows/get_flow_detail.', 'Call stop_proxy only when replacing that capture is intended.'],
+    });
+    // The installed daemon always runs the proxy. Attach the app gateway to it
+    // instead of refusing; guardGlobal already ensured no other live client
+    // holds routing claims.
+    const reuseEngine = engine.isRunning();
+    if (reuseEngine && args.tls_passthrough?.length) throw Object.assign(new Error('tls_passthrough can only be set when the proxy starts, and the proxy is already running.'), {
+      code: 'TLS_PASSTHROUGH_REQUIRES_RESTART', retryable: false,
+      recovery: ['Retry without tls_passthrough, or stop_proxy first if restarting the shared proxy is intended.'],
     });
     const publicPort = args.port ?? 8083;
     const daemonPort = (await readState())?.daemon_proxy_port ?? PROXY_PORT_DEFAULT;
-    if (publicPort === daemonPort) throw Object.assign(new Error('App capture needs a separate gateway port so daemon recovery cannot turn cached app routing into broad capture.'), {
+    if (publicPort === daemonPort || (reuseEngine && publicPort === engine.port)) throw Object.assign(new Error('App capture needs a separate gateway port so daemon recovery cannot turn cached app routing into broad capture.'), {
       code: 'APP_PROXY_PORT_CONFLICT', recovery: ['Use the default app gateway port or choose a port different from the daemon proxy port.'],
     });
-    const app = await resolveSimulatorApplication(args);
-    const session = await create_capture_session({
-      name: `${args.bundle_id} on ${app.device.name}`, activate: true,
-      metadata: { capture_scope: 'app', bundle_id: args.bundle_id, device_id: args.udid },
-    });
+    const app = await appOps.resolveApplication(args);
+    // A running proxy cannot switch sessions without splitting in-flight
+    // flows, so a reused proxy keeps recording into its active session.
+    const session = reuseEngine
+      ? { session: await engine.sessionStore.getSession(engine.sessionId) }
+      : await create_capture_session({
+        name: `${args.bundle_id} on ${app.device.name}`, activate: true,
+        metadata: { capture_scope: 'app', bundle_id: args.bundle_id, device_id: app.device.udid },
+      });
     let routing;
     let trust;
+    appCaptureStarting = true;
+    appOwner = { client_id: caller.client_id === LEGACY_CLIENT_ID ? null : caller.client_id, task_id: caller.task_id };
+    appParticipants.clear();
+    if (appOwner.client_id) appParticipants.add(appOwner.client_id);
     try {
-      await start_proxy({ port: 0, auto_setup: false, tls_passthrough: args.tls_passthrough });
+      if (!reuseEngine) await start_proxy({ port: 0, auto_setup: false, tls_passthrough: args.tls_passthrough });
       ({ trust, routing } = await setupSimulatorRouting({
         certPath: await activeCaCertificate(), keyPath: engine.caKeyPath,
-        trust: (certPath) => trustCaOnSimulators(certPath, { device_ids: [args.udid] }),
+        trust: (certPath) => appOps.trustDevices(certPath, { device_ids: [app.device.udid] }),
+        ...(appOps.verifyCertificate ? { verify: appOps.verifyCertificate } : {}),
         applyRouting: async () => {
-          appGateway = new AppProxyGateway({ proxyPort: engine.port, classify: createAppClassifier({
-            appPath: app.appPath, resolveAppPath: () => refreshSimulatorApplicationPath(app), verifyProcess: simulatorProcessVerifier(app),
-          }) });
-          await appGateway.start(publicPort);
+          const gateway = new AppProxyGateway({ proxyPort: engine.port, classify: appOps.createClassifier(app) });
+          appGateway = gateway;
+          await gateway.start(publicPort);
+          installAppRoute(gateway, app.device.udid);
           return applyPacRouting({ domains: ['*'], allowBroad: true,
             networkService: args.network_service, pacPort: args.pac_port ?? PAC_PORT_DEFAULT,
-            proxyPort: appGateway.port, pacServer, durationSeconds: args.duration_seconds ?? 3600,
+            proxyPort: gateway.port, pacServer, durationSeconds: args.duration_seconds ?? 3600, ...routingCommands,
           });
         },
       }));
-      appScope = { mode: 'app', bundle_id: args.bundle_id, device_id: args.udid,
+      appScope = { mode: 'app', bundle_id: args.bundle_id, device_id: app.device.udid,
         simulator: app.device.name, mac_keychain_changed: false,
         coverage: 'Only connections attributed to the selected app process are inspected. Background helpers and unknown owners pass through without capture.' };
       await patchState({ proxy_port: appGateway.port, capture_scope: appScope });
       const restart = args.restart_app === false ? null
-        : await restartSimApps({ udid: args.udid, bundle_id: args.bundle_id, developer_dir: app.developerDir });
+        : await appOps.restartApp({ udid: app.device.udid, bundle_id: args.bundle_id, developer_dir: app.developerDir });
       if (restart?.failed?.length) throw Object.assign(new Error('The selected app could not be launched.'), { code: 'APP_LAUNCH_FAILED' });
       return { status: 'capturing_app', scope: appScope, port: appGateway.port, trust, routing, restart, session: session.session,
-        network_scope: 'Mac proxy routing uses a local gateway; other apps are forwarded without inspection or storage.' };
+        reused_running_proxy: reuseEngine,
+        network_scope: 'Mac proxy routing uses a local gateway; other apps are forwarded without inspection or storage.',
+        next_actions: ['Trigger the app request, then call wait_for_flow or get_flows. App flows are attributed to this agent and Simulator.'] };
     } catch (error) {
-      await stop_proxy();
+      appCaptureStarting = false;
+      if (reuseEngine) await stopAppGateway();
+      else await stop_proxy();
       throw error;
-    }
+    } finally { appCaptureStarting = false; }
+  }
+
+  // When macOS settings cannot be restored, keep the recovery breadcrumbs but
+  // route nothing: a PAC still pointing at '*' would become broad capture once
+  // any proxy listens on the recorded or default port again.
+  async function neutralizeRouting() {
+    try { pacServer.setBody?.('function FindProxyForURL() { return "DIRECT"; }'); } catch { /* best effort */ }
+    try { await patchState({ domains: [] }); } catch { /* best effort */ }
+  }
+
+  // Ends app-only capture but keeps a proxy that was already running (the
+  // daemon's) for other work, restoring any claimed domain routing.
+  async function stopAppGateway() {
+    let routingCleanupError = null;
+    try { await clearPacRouting({ pacServer, run }); }
+    catch (error) { routingCleanupError = error?.message ?? String(error); await neutralizeRouting(); }
+    try { await appGateway?.stop(); } finally { resetAppCapture(); }
+    await patchState({ proxy_port: engine.port, capture_scope: null,
+      ...(routingCleanupError ? { cleanup_error: routingCleanupError } : {}) });
+    if ((await claims.listClaims({ now: now() })).length) await routingController().sync().catch(() => {});
   }
 
   async function stop_proxy(_args = {}, { routingOnly = false, skipRouting = false, timeoutCapMs, graceMs } = {}) {
@@ -619,7 +700,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
         Promise.resolve().then(() => onboardingPortal.stop()),
         Promise.resolve().then(() => reverseProxies.stopAll()),
       ]);
-      appGateway = null; appScope = null;
+      resetAppCapture();
       await patchState({ proxy_port: null, capture_scope: null, stopped_at: new Date().toISOString() });
       const failed = results.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
@@ -628,10 +709,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     await routingController().stop();
     let routingCleanupError = null;
     try { await clearPacRouting({ pacServer, run }); }
-    catch (error) { routingCleanupError = error?.message ?? String(error); }
-    await appGateway?.stop();
-    appGateway = null;
-    appScope = null;
+    catch (error) { routingCleanupError = error?.message ?? String(error); await neutralizeRouting(); }
+    try { await appGateway?.stop(); } finally { resetAppCapture(); }
     const out = await engine.stop();
     await stop_sim_watcher();
     await onboardingPortal.stop();
@@ -688,8 +767,14 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return await trustCaOnSimulators(await activeCaCertificate());
   }
 
+  // Restarting every running app on every booted Simulator (Xcode debug
+  // sessions included) must be an explicit choice. By default only a named
+  // bundle_id is relaunched.
+  const restartAppsDefault = args => args.restart_apps ?? Boolean(args.bundle_id);
+
   async function setup_simulator_certificate(args = {}, context = {}) {
-    if (args.restart_apps !== false) await guardGlobal(args, context);
+    const restart_apps = restartAppsDefault(args);
+    if (restart_apps) await guardGlobal(args, context);
     const devices = args.device_ids ?? await claimedDevices(context);
     return setupSimulatorCertificates({
       cert_path: await activeCaCertificate(),
@@ -697,7 +782,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       device_ids: devices.length ? devices : undefined,
       developer_dir: args.developer_dir,
       boot_shutdown: args.boot_shutdown ?? false,
-      restart_apps: args.restart_apps ?? true,
+      restart_apps,
       bundle_id: args.bundle_id,
     });
   }
@@ -709,7 +794,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       preview_device_set: args.preview_device_set,
       developer_dir: args.developer_dir,
       boot_shutdown: args.boot_shutdown ?? false,
-      restart_apps: args.restart_apps ?? true,
+      restart_apps: restartAppsDefault(args),
       bundle_id: args.bundle_id,
     });
   }
@@ -2710,6 +2795,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       if (name === 'reorder_rules') return { ...result, rules: result.rules.map(r => publicRule(r, context)) };
       return result;
     };
+    // A paused request must be resolvable at once, not after a queued
+    // Simulator setup or capture start that can take tens of seconds.
+    if (['resolve_breakpoint', 'cancel_breakpoint'].includes(name)) { tools[name] = mutateResource; continue; }
     tools[name] = (args = {}, context = {}) => {
       const result = resourceMutation.then(() => mutateResource(args, context));
       resourceMutation = result.catch(() => {});
