@@ -162,6 +162,10 @@ export class ProxyEngine {
     this.breakpointScope({});
     this.deviceResolver = deviceResolver;
     this.captureSockets = new Map();
+    // Installed by app-only capture: { isRouted(port), attribution(), inScope(owner) }.
+    // Gateway connections come from this process, so socket lookups cannot
+    // identify the Simulator app; the gateway already did.
+    this.appRoute = null;
     this.attributeFlow = createFlowAttributor({ listClaims: () => routingClaims.listClaims() });
     this.attributeFlow('', null);
     this.logWrite = logWrite;
@@ -324,6 +328,11 @@ export class ProxyEngine {
     registerGauge('proxy.active_connections', activeConnections);
     listener.maxConnections = 128;
     listener.on('connection', socket => {
+      // mockttp re-emits the decrypted TLS socket of a CONNECT tunnel with the
+      // same peer port. Keep the outer TCP socket: its owner lookup is already
+      // running, and a fresh socket object would lose the first request's device.
+      const outer = this.captureSockets.get(socket.remotePort);
+      if (outer && outer !== socket && !outer.destroyed) return;
       this.captureSockets.set(socket.remotePort, socket);
       try { this.deviceResolver(socket); } catch { increment('proxy.attribution_degraded'); }
       socket.once('close', () => {
@@ -455,9 +464,13 @@ export class ProxyEngine {
     await this.server.on('request', (req) => {
       let attribution;
       try {
-        const socket = this.captureSockets.get(req.remotePort ?? req.remote_port);
-        const device = socket ? this.deviceResolver(socket) : null;
-        attribution = this.attributeFlow(req.hostname ?? new URL(req.url).hostname, device);
+        const route = this.#routedApp(req);
+        if (route) attribution = route.attribution();
+        else {
+          const socket = this.captureSockets.get(req.remotePort ?? req.remote_port);
+          const device = socket ? this.deviceResolver(socket) : null;
+          attribution = this.attributeFlow(req.hostname ?? new URL(req.url).hostname, device);
+        }
       } catch {
         increment('proxy.attribution_degraded');
         attribution = { owner_client: null, owner_task: null, device_udid: null, attribution: 'unknown' };
@@ -511,6 +524,7 @@ export class ProxyEngine {
         const rawCaptureEnabled = this.storeSensitiveData && this.captureBodyMode === 'all';
         const stored = await this.bodyWorkers.process({ buffer: resBody, headers: res.headers, flowId: res.id, kind: 'res', storeSensitiveData: rawCaptureEnabled, captureBodyMode: this.captureBodyMode, maxBodySize: this.maxBodySize });
         const existing = await this.getDurableFlow(res.id) ?? { id: res.id, timestamp: Date.now(), request: null };
+        this.#backfillDevice(existing);
         existing.response = {
           statusCode: res.statusCode,
           statusMessage: res.statusMessage,
@@ -536,6 +550,22 @@ export class ProxyEngine {
         await this.#persistFlow(existing);
       }, res.body?.buffer?.length ?? 0);
     });
+  }
+
+  #routedApp(req) {
+    try { return this.appRoute?.isRouted(req.remotePort ?? req.remote_port) ? this.appRoute : null; }
+    catch { return null; }
+  }
+
+  // The owner lookup for a new connection finishes after its first request is
+  // recorded. Complete the device attribution when the response arrives.
+  #backfillDevice(flow) {
+    if (flow.device_udid || flow.attribution === 'app' || !flow.request) return;
+    try {
+      const socket = this.captureSockets.get(flow.request.remote_port);
+      const device = socket ? this.deviceResolver(socket) : null;
+      if (device) Object.assign(flow, this.attributeFlow(flow.request.hostname ?? new URL(flow.request.url).hostname, device));
+    } catch { increment('proxy.attribution_degraded'); }
   }
 
   #queueCapture(id, capture, bytes = 0) {
@@ -1056,6 +1086,8 @@ export class ProxyEngine {
     const regex = compileSafeRegex(rule.url_pattern, 'url_pattern');
     let builder = methodBuilder(ruleServer, rule.method, regex).asPriority(runtimePriority);
     if (rule.match_scope === 'mine') builder = builder.matching(req => {
+      const route = this.#routedApp(req);
+      if (route) return route.inScope(rule.owner);
       let device = null;
       try {
         const socket = this.captureSockets.get(req.remotePort ?? req.remote_port);
@@ -1095,6 +1127,8 @@ export class ProxyEngine {
           ruleId: rule.rule_id,
           owner: rule.owner, scope: rule.scope ?? 'all',
           inScope: req => {
+            const route = this.#routedApp(req);
+            if (route) return route.inScope(rule.owner);
             let device = null;
             try {
               const socket = this.captureSockets.get(req.remotePort ?? req.remote_port);

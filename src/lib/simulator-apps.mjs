@@ -56,7 +56,9 @@ export async function refreshSimulatorApplicationPath({ device, developerDir, bu
 export function simulatorProcessVerifier({ device, bundle_id, developerDir }) {
   return async (pid) => {
     const { stdout } = await execute('/usr/bin/xcrun', ['simctl', 'spawn', device.udid, 'launchctl', 'list'], {
-      env: { ...process.env, DEVELOPER_DIR: developerDir }, timeout: 2000, maxBuffer: 1024 * 1024,
+      // Only reinstall candidates reach this check; `simctl spawn` can take
+      // several seconds on a loaded Mac, so a short deadline dropped capture.
+      env: { ...process.env, DEVELOPER_DIR: developerDir }, timeout: 15_000, maxBuffer: 1024 * 1024,
     });
     return stdout.split('\n').some((line) => {
       const fields = line.trim().split(/\s+/);

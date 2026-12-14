@@ -17,6 +17,14 @@ export function findConnectionOwner(output, clientPort, proxyPort) {
   return null;
 }
 
+// A reinstalled app keeps its bundle directory name (and Simulator); only the
+// container UUID changes. Anything else cannot be the selected app.
+function reinstallCandidate(actual, selected) {
+  if (path.basename(path.dirname(actual)) !== path.basename(selected)) return false;
+  const device = simulatorDeviceUdid(selected);
+  return !device || simulatorDeviceUdid(actual) === device;
+}
+
 export function createAppClassifier({
   appPath, resolveAppPath, verifyProcess = async () => true,
   execute = executeFile, realpath = fs.realpath, maxPending = 128,
@@ -60,25 +68,33 @@ export function createAppClassifier({
         let refresh;
         const inspect = async (pid) => {
           try {
-            if (!await verifyProcess(pid)) return 'other';
+            // The executable path is the cheap check and runs first: only the
+            // selected bundle's main executable can be the selected app
+            // (extensions and helpers live deeper in the bundle). `simctl spawn`
+            // takes seconds, so it runs only when the path cannot decide.
             const result = await execute('/bin/ps', ['-p', String(pid), '-o', 'comm='], { timeout: 1000, maxBuffer: 16 * 1024 });
             const executable = result.stdout.trim();
             if (!path.isAbsolute(executable)) return 'unknown';
             const actual = await realpath(executable);
             let selected = await realpath(selectedPath).catch(() => null);
-            if (selected && actual.startsWith(selected + path.sep)) return 'selected';
+            if (selected && path.dirname(actual) === selected) {
+              // A user-installed app lives in its own Simulator's container, so
+              // the path also proves the device. Runtime (system) apps are shared
+              // by every Simulator of that runtime and still need the process check.
+              if (simulatorDeviceUdid(selected)) return 'selected';
+              return await verifyProcess(pid) ? 'selected' : 'other';
+            }
+            if (!resolveAppPath || !reinstallCandidate(actual, selected ?? selectedPath)) return 'other';
             // A Simulator reinstall can replace the app container. Re-resolve
             // only after verifying the selected Simulator and bundle process.
-            if (resolveAppPath) {
-              refresh ??= Promise.resolve().then(resolveAppPath).then((value) => {
-                selectedPath = path.resolve(value);
-                pathRefreshes += 1;
-                return realpath(selectedPath);
-              });
-              selected = await refresh;
-              if (actual.startsWith(selected + path.sep)) return 'selected';
-            }
-            return 'other';
+            if (!await verifyProcess(pid)) return 'other';
+            refresh ??= Promise.resolve().then(resolveAppPath).then((value) => {
+              selectedPath = path.resolve(value);
+              pathRefreshes += 1;
+              return realpath(selectedPath);
+            });
+            selected = await refresh;
+            return path.dirname(actual) === selected ? 'selected' : 'other';
           } catch { return 'unknown'; }
         };
         await Promise.all(jobs.map(async (job) => {

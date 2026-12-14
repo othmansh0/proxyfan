@@ -59,7 +59,12 @@ export function gettingStarted(args = {}, status = null, { daemonReachable = fal
   const local = target && ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname);
   if (target?.username || target?.password) throw Object.assign(new Error('Use a URL without embedded credentials.'), { code: 'URL_CREDENTIALS_REJECTED' });
   if (args.task_id && !status.capture_lease?.active) next.push({ tool: 'acquire_capture_lease', arguments: { task_id: args.task_id } });
-  if (status.running && !local) {
+  // The installed daemon always runs the proxy, so "running" alone does not
+  // mean anything is routed. App scope needs an app capture (or own routing).
+  const appCapture = status.app_gateway ? status.capture_scope ?? { mode: 'app' } : null;
+  const otherApp = appCapture?.bundle_id && ((args.bundle_id && appCapture.bundle_id !== args.bundle_id) || (args.udid && appCapture.device_id !== args.udid));
+  const capturing = Boolean(appCapture) || ownRoutingActive;
+  if (status.running && !local && (capturing || scope !== 'app')) {
     next.push({ tool: 'get_flows', arguments: { ...(target ? { host: target.hostname } : {}), limit: 20 } });
   } else if (scope === 'app' && !local) {
     next.push({ tool: 'list_simulator_apps', arguments: args.udid ? { udid: args.udid } : {} });
@@ -86,8 +91,11 @@ export function gettingStarted(args = {}, status = null, { daemonReachable = fal
     }
   }
   return { app_traffic_verified: false, service_ready: Boolean(status.running && status.recording),
-    stage: status.app_gateway?.coverage_degraded ? 'capture_coverage_degraded' : status.running ? 'capture_service_ready_app_traffic_unverified' : 'proxy_stopped',
+    stage: status.app_gateway?.coverage_degraded ? 'capture_coverage_degraded'
+      : status.running && scope === 'app' && !capturing && !local ? 'app_capture_not_started'
+        : status.running ? 'capture_service_ready_app_traffic_unverified' : 'proxy_stopped',
     status, next_calls: next, ...setup, next_actions: [
+      ...(otherApp ? [`App-only capture is already active for ${appCapture.bundle_id} on ${appCapture.simulator ?? appCapture.device_id}. Reuse it, or stop_proxy before capturing a different app.`] : []),
       'Reuse the active session; update_capture_session can rename it without stopping capture. Acquire/renew a task lease before shared changes.',
       'For Simulator HTTPS, set up and verify the selected device certificate before triggering the app.',
       'Trigger the app request; call get_flows then get_flow_detail. Service readiness is not proof of app routing.',

@@ -89,9 +89,48 @@ test('unavailable attribution or a non-loopback client never grants inspection',
 });
 
 test('a process from a different Simulator cannot be inspected even with the same bundle path', async () => {
-  const classify = createAppClassifier({ appPath: '/runtime/Safari.app',
-    verifyProcess: async () => false, realpath: async () => assert.fail('Process from another Simulator'),
-    execute: async () => ({ stdout: 'p200\nn127.0.0.1:50000->127.0.0.1:8083\n' }),
-  });
+  // Runtime (system) apps share one bundle path across every Simulator of a
+  // runtime, so the path match alone must not select them.
+  for (const allowed of [false, true]) {
+    const classify = createAppClassifier({ appPath: '/runtime/Safari.app',
+      verifyProcess: async () => allowed, realpath: async (value) => value,
+      execute: async (file) => ({ stdout: file === '/usr/sbin/lsof'
+        ? 'p200\nn127.0.0.1:50000->127.0.0.1:8083\n' : '/runtime/Safari.app/Safari' }),
+    });
+    assert.equal(await classify({ remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 }), allowed ? 'selected' : 'other');
+  }
+});
+
+const UDID = 'ABCDEF01-2345-6789-ABCD-EF0123456789';
+const container = (uuid) => `/Users/x/Library/Developer/CoreSimulator/Devices/${UDID}/data/Containers/Bundle/Application/${uuid}/Selected.app`;
+
+test('a user-installed app is selected by its container path without the slow simctl process check', async () => {
+  const classify = createAppClassifier({ appPath: container('A'), realpath: async (value) => value,
+    resolveAppPath: async () => assert.fail('no refresh for a matching path'),
+    verifyProcess: async () => assert.fail('simctl spawn must not run for a path match'),
+    execute: async (file) => ({ stdout: file === '/usr/sbin/lsof'
+      ? 'p200\nn127.0.0.1:50000->127.0.0.1:8083\n' : `${container('A')}/Selected` }) });
+  assert.equal(await classify({ remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 }), 'selected');
+});
+
+test('unrelated Mac processes and app extensions are rejected without the simctl process check', async () => {
+  for (const executable of ['/Applications/Safari.app/Contents/MacOS/Safari', `${container('A')}/PlugIns/Widget.appex/Widget`,
+    `/Users/x/Library/Developer/CoreSimulator/Devices/${UDID}/data/Containers/Bundle/Application/B/Other.app/Other`]) {
+    const classify = createAppClassifier({ appPath: container('A'), realpath: async (value) => value,
+      resolveAppPath: async () => assert.fail('no refresh for an unrelated process'),
+      verifyProcess: async () => assert.fail(`simctl spawn must not run for ${executable}`),
+      execute: async (file) => ({ stdout: file === '/usr/sbin/lsof'
+        ? 'p200\nn127.0.0.1:50000->127.0.0.1:8083\n' : executable }) });
+    assert.equal(await classify({ remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 }), 'other');
+  }
+});
+
+test('a reinstalled app on another Simulator is never a reinstall candidate', async () => {
+  const other = '11111111-2222-3333-4444-555555555555';
+  const classify = createAppClassifier({ appPath: container('A'), realpath: async (value) => value,
+    resolveAppPath: async () => assert.fail('no refresh for another Simulator'),
+    verifyProcess: async () => assert.fail('simctl spawn must not run for another Simulator'),
+    execute: async (file) => ({ stdout: file === '/usr/sbin/lsof' ? 'p200\nn127.0.0.1:50000->127.0.0.1:8083\n'
+      : `/Users/x/Library/Developer/CoreSimulator/Devices/${other}/data/Containers/Bundle/Application/C/Selected.app/Selected` }) });
   assert.equal(await classify({ remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 }), 'other');
 });

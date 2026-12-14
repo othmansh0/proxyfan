@@ -5,11 +5,19 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 
-function destination(authority) {
-  const target = new URL(`http://${authority}`);
-  if (target.username || target.password || target.pathname !== '/' || target.search || target.hash) throw new Error('Invalid CONNECT target.');
-  return { host: target.hostname.replace(/^\[|\]$/g, ''), port: Number(target.port || 443) };
+// CONNECT uses authority-form (`host:port` or `[v6]:port`). Parse it directly:
+// WHATWG URL drops a scheme-default port, which turned `host:80` into 443.
+export function destination(authority) {
+  const match = /^(?:\[([0-9a-f:.]+)\]|([^\s/?#@:[\]]+))(?::(\d{1,5}))?$/i.exec(String(authority ?? ''));
+  const port = match?.[3] === undefined ? 443 : Number(match[3]);
+  if (!match || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid CONNECT target.');
+  return { host: match[1] ?? match[2], port };
 }
+
+const bareHost = (hostname) => hostname.replace(/^\[|\]$/g, '');
+// The gateway carries every proxy-aware Mac connection while app capture is on,
+// so it needs more headroom than the per-capture engine bound.
+export const GATEWAY_MAX_CONNECTIONS = 1024;
 
 function requestHead(request, url = request.url) {
   const headers = [];
@@ -29,6 +37,10 @@ export class AppProxyGateway {
     this.port = null;
     this.sockets = new Set();
     this.identities = new WeakMap();
+    // Local ports of gateway->engine connections that carry selected-app
+    // traffic. The engine uses them to attribute those flows to the capture.
+    this.routedPorts = new Set();
+    this.routedSockets = new WeakSet();
     this.counts = { selected: 0, other: 0, unknown: 0 };
     this.httpAgent = new http.Agent({ keepAlive: true });
     this.httpsAgent = new https.Agent({ keepAlive: true });
@@ -43,7 +55,7 @@ export class AppProxyGateway {
       });
     });
     this.drainTracking = trackServer(server);
-    server.maxConnections = 128;
+    server.maxConnections = GATEWAY_MAX_CONNECTIONS;
     server.on('drop', () => { increment('gateway.connections_dropped'); this.dropLog({}); });
     server.on('connection', (socket) => this.track(socket));
     server.on('connect', (request, socket, head) => {
@@ -68,6 +80,22 @@ export class AppProxyGateway {
     socket.on('error', () => {});
   }
 
+  // Register before the first byte is written: the engine reads the request in
+  // a later I/O turn of this same process, so the port is always known first.
+  markRouted(socket) {
+    if (this.routedSockets.has(socket)) return;
+    this.routedSockets.add(socket);
+    const add = () => {
+      const port = socket.localPort;
+      if (!port) return;
+      this.routedPorts.add(port);
+      socket.once('close', () => this.routedPorts.delete(port));
+    };
+    if (socket.localPort) add(); else socket.once('connect', add);
+  }
+
+  isRouted(port) { return this.routedPorts.has(port); }
+
   identity(socket) {
     if (!this.identities.has(socket)) {
       const result = Promise.resolve().then(() => this.classify(socket)).catch(() => 'unknown').then((identity) => {
@@ -91,13 +119,14 @@ export class AppProxyGateway {
     const transport = selected || url.protocol === 'http:' ? http : https;
     const target = selected
       ? { hostname: '127.0.0.1', port: this.proxyPort, path: request.url }
-      : { hostname: url.hostname, port: url.port || undefined, path: url.pathname + url.search };
+      : { hostname: bareHost(url.hostname), port: url.port || undefined, path: url.pathname + url.search };
     const upstream = transport.request({ ...target, method: request.method, headers,
       agent: transport === http ? this.httpAgent : this.httpsAgent }, (received) => {
       response.writeHead(received.statusCode ?? 502, received.rawHeaders);
       received.pipe(response);
       received.on('error', () => response.destroy());
     });
+    if (selected) upstream.once('socket', (socket) => this.markRouted(socket));
     upstream.on('error', () => {
       if (!response.headersSent) response.writeHead(502);
       response.end();
@@ -112,6 +141,7 @@ export class AppProxyGateway {
     if (!this.server || socket.destroyed) return;
     const target = selected ? { host: '127.0.0.1', port: this.proxyPort } : destination(request.url);
     const upstream = net.connect(target);
+    if (selected) this.markRouted(upstream);
     this.track(upstream);
     upstream.setTimeout(15_000, () => upstream.destroy());
     upstream.once('connect', () => {
@@ -133,8 +163,9 @@ export class AppProxyGateway {
     if (!['ws:', 'http:'].includes(url.protocol)) throw new Error('Unsupported WebSocket proxy target.');
     const target = selected
       ? { host: '127.0.0.1', port: this.proxyPort }
-      : { host: url.hostname, port: Number(url.port || 80) };
+      : { host: bareHost(url.hostname), port: Number(url.port || 80) };
     const upstream = net.connect(target);
+    if (selected) this.markRouted(upstream);
     this.track(upstream);
     upstream.once('connect', () => {
       upstream.write(requestHead(request, selected ? request.url : url.pathname + url.search));
@@ -161,6 +192,7 @@ export class AppProxyGateway {
     logLine('gateway', 'drain completed', summary);
     this.server = null;
     this.port = null;
+    this.routedPorts.clear();
     this.drainTracking.dispose();
     this.dropLog.flush();
     this.httpAgent.destroy();

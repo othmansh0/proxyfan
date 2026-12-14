@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+iOS Simulator app-only capture fixes.
+
+- **App-only flows belong to their agent.** Flows captured through the app gateway are stamped with `attribution: "app"`, the selected Simulator and the agent that started (or joined) the capture. Default `scope: "mine"` reads, `wait_for_flow`, `get_flow_detail`, `capture_to_mock` and breakpoints now include them instead of hiding them.
+- **No missed requests or Mac-wide slowdown.** The app classifier decides from the executable path first. The multi-second `simctl spawn` check runs only for runtime (system) apps and reinstall candidates, so new connections are no longer held for seconds or dropped as unknown.
+- **App capture works on the installed daemon.** `start_app_capture` attaches to the already-running proxy instead of failing with `CAPTURE_ALREADY_RUNNING`, and `get_started` suggests it when nothing is captured yet.
+- **App routing stays in place, then ends on time.** Claim expiry, renewal, other agents' clears and presence loss no longer rewrite or clear the app-capture PAC. Guardian mode now enforces the routing duration, and a failed restore no longer leaves `*` aimed at the next proxy.
+- **The guardian serves fresh PAC state.** Its PAC cache is keyed by the state files, so macOS no longer receives a stale `DIRECT` body right after routing turns on.
+- **No surprise app restarts.** `setup_simulator_certificate`, `setup_xcode_preview_certificate` and `start_proxy` with `auto_setup` relaunch only the `bundle_id` you pass.
+- **Clear failures.** A shut-down or unknown `device_ids` entry is reported (`skipped_shutdown`/`not_found`, `ok: false`). Results whose data reports `ok: false` are no longer summarised as successful.
+- The first HTTPS request inside a CONNECT tunnel keeps its Simulator device, and later responses complete a device lookup that finished late.
+- `resolve_breakpoint` and `cancel_breakpoint` no longer wait behind queued Simulator or capture mutations.
+- The app gateway forwards `CONNECT host:80` to port 80, supports IPv6 literal origins, and accepts up to 1024 connections.
+- Update `ws` to 8.23.2 and `cross-spawn` to 7.1.2 (security advisories).
+
 ## 0.11.1 — 2026-11-26
 
 - Publish under the unscoped npm name `proxyfan` for shorter install commands and imports.

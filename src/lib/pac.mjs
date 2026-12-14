@@ -378,9 +378,12 @@ export async function rearmRouting({ claims = createRoutingClaimsStore(), contro
 
 // Explicit sync is the startup hook. Later runtime wiring owns when it is safe
 // to re-arm persisted intent; construction alone never changes system routing.
+// `paused` reports an exclusive capture mode (app-only capture) that owns the
+// PAC. While it is true, claim changes and expiry never rewrite or clear it.
 export function createRoutingController({ claims, pacServer, proxyPort, pacPort, networkService,
   run = execFileP, select = pickActiveNetworkService, now = Date.now,
   setTimer = setTimeout, clearTimer = clearTimeout, record = recordRuntimeEvent, loadavg, cores,
+  paused = () => false,
 }) {
   let queue = Promise.resolve(), timer = null, stopped = false;
   let lastChange = null;
@@ -422,7 +425,7 @@ export function createRoutingController({ claims, pacServer, proxyPort, pacPort,
     timer?.unref?.();
   }
   async function syncInternal(options = {}, reason = 'sync') {
-    if (stopped) return statusInternal();
+    if (stopped || paused()) return statusInternal();
     const signal = options.signal ? AbortSignal.any([options.signal, cancellation.signal]) : cancellation.signal;
     signal.throwIfAborted();
     const rows = await claims.listClaims({ now: now() });
