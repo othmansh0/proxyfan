@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.11.2 — 2026-12-14
+
 iOS Simulator app-only capture fixes.
 
 - **App-only flows belong to their agent.** Flows captured through the app gateway are stamped with `attribution: "app"`, the selected Simulator and the agent that started (or joined) the capture. Default `scope: "mine"` reads, `wait_for_flow`, `get_flow_detail`, `capture_to_mock` and breakpoints now include them instead of hiding them.
