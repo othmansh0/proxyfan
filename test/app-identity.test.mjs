@@ -48,7 +48,7 @@ test('a burst shares a fresh socket snapshot and process verification instead of
   assert.equal(classify.status().coverage, 'observed');
   await classify({ remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 });
   assert.equal(socketLookups, 2, 'later connections must not reuse stale port ownership');
-  assert.equal(processChecks, 2, 'PID identity must not outlive a socket batch');
+  assert.equal(processChecks, 1, 'the slow process check is cached per pid and executable (see app-classifier-latency)');
 });
 
 test('reinstall refreshes the bundle path only for a positively verified selected Simulator process', async () => {

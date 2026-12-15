@@ -38,8 +38,9 @@ export class AppProxyGateway {
     this.sockets = new Set();
     this.identities = new WeakMap();
     // Local ports of gateway->engine connections that carry selected-app
-    // traffic. The engine uses them to attribute those flows to the capture.
-    this.routedPorts = new Set();
+    // traffic, mapped to the socket that owns each port now. The engine uses
+    // them to attribute those flows to the capture.
+    this.routedPorts = new Map();
     this.routedSockets = new WeakSet();
     this.counts = { selected: 0, other: 0, unknown: 0 };
     this.httpAgent = new http.Agent({ keepAlive: true });
@@ -88,8 +89,10 @@ export class AppProxyGateway {
     const add = () => {
       const port = socket.localPort;
       if (!port) return;
-      this.routedPorts.add(port);
-      socket.once('close', () => this.routedPorts.delete(port));
+      this.routedPorts.set(port, socket);
+      // A port can be reused by a newer connection before this one's close
+      // event runs: only the current owner removes the entry.
+      socket.once('close', () => { if (this.routedPorts.get(port) === socket) this.routedPorts.delete(port); });
     };
     if (socket.localPort) add(); else socket.once('connect', add);
   }
