@@ -4,6 +4,7 @@ coverage/
 *.log
 .proxyfan/
 .proxy-mcp/
+.proxy-mate/
 
 
 artifacts/

@@ -44,7 +44,7 @@ Automatic upgrades preserve proxy/control ports, textual capture policy and TLS 
 
 ## Migrate from private GitHub Packages
 
-For the former package name, first read [Migrate from proxy-mcp](#migrate-from-proxy-mcp).
+For the former package name, first read [Migrate from Proxy Mate](#migrate-from-proxy-mcp).
 
 ProxyFan installs from the public npm registry under the unscoped name `proxyfan`. If your default npm registry points elsewhere, set the public registry for this command:
 

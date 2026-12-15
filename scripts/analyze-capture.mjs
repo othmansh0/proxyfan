@@ -8,7 +8,7 @@ if (!args.input) usage('Missing --input <capture.json|har>.');
 
 try {
   const document = JSON.parse(await fs.readFile(args.input, 'utf8'));
-  const flows = ['proxyfan.session/v1', 'proxy-mcp.session/v1'].includes(document?.format)
+  const flows = ['proxyfan.session/v1', 'proxy-mate.session/v1', 'proxy-mcp.session/v1'].includes(document?.format)
     ? document.session?.flows
     : document?.log?.entries?.map(fromHarEntry);
   if (!Array.isArray(flows)) usage('Input must be a proxyfan capture-session export or HAR document.');
