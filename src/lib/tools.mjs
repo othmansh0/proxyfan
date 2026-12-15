@@ -593,6 +593,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       ({ trust, routing } = await setupSimulatorRouting({
         certPath: activeCaCert,
         keyPath: engine.caKeyPath,
+        // Only the Simulators the caller named gate routing; another booted
+        // Simulator failing verification is reported, not fatal.
+        deviceIds: args.device_udid === undefined ? undefined : [args.device_udid].flat(),
         applyRouting: () => applyClaim({ ...args, domains }, context),
       }));
     } catch (error) {
