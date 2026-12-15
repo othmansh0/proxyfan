@@ -78,7 +78,8 @@ export async function runCaptureSetup({ ask, write, call }) {
   if (!/^(y|yes)$/i.test((await ask('Start capture? [y/N]: ')).trim())) return { status: 'cancelled' };
   const status = await call('get_proxy_status', {});
   const port = status.port ?? 8080;
-  if (status.running) await call('stop_proxy', {});
+  // App capture attaches to the running shared proxy; only broader modes restart it.
+  if (status.running && scope !== 'app') await call('stop_proxy', {});
   try {
     let result;
     if (scope === 'app') {
@@ -100,7 +101,7 @@ export async function runCaptureSetup({ ask, write, call }) {
     write('Capture is ready. Run the app action, then ask your agent to inspect its requests.\n');
     return result;
   } catch (error) {
-    await call('stop_proxy', {}).catch(() => {});
+    await call(scope === 'app' ? 'stop_app_capture' : 'stop_proxy', {}).catch(() => {});
     throw error;
   }
 }
