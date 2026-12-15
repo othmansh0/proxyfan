@@ -341,3 +341,27 @@ test('another agent\'s routing claim does not block the owner from ending its ow
   // The whole proxy is still protected by the peer's claim.
   await assert.rejects(f.tools.stop_proxy({}, owner), { code: 'OTHER_CLIENTS_ACTIVE' });
 });
+
+test('expiry firing while the capture is being renewed waits for the renewal and then does nothing', async t => {
+  let gate = null;
+  const network = fakeNetworksetup();
+  const run = async (file, args) => { if (gate && args[0] === '-setautoproxyurl') await gate.promise; return network.run(file, args); };
+  const f = await fixture(t, { run });
+  await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
+  await start(f, { duration_seconds: 60 });
+  const first = f.armed.findLast(timer => timer.ms === 60_000);
+  gate = Promise.withResolvers();
+  let settled = false;
+  const renewal = start(f, { duration_seconds: 600 }).finally(() => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 50)); // renewal is now inside networksetup
+  assert.equal(settled, false, 'renewal is blocked inside networksetup');
+  const expiry = first.fn(); // the old deadline fires mid-renewal
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.ok(f.engine.appRoute, 'expiry did not run underneath the renewal');
+  gate.resolve(); gate = null;
+  const renewed = await renewal;
+  await expiry;
+  assert.equal(renewed.status, 'capturing_app');
+  assert.ok(f.engine.appRoute, 'the renewed capture is still running');
+  assert.equal(network.actual.enabled, true);
+});
