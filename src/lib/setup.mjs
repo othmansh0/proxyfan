@@ -74,7 +74,9 @@ export async function runCaptureSetup({ ask, write, call }) {
   write(scope === 'app'
     ? 'Only identified app connections will be inspected. Mac Keychain trust is not requested. The local gateway forwards other and unidentified connections without capture; background helpers may not be attributable. Mac proxy routing will change for this session.\n'
     : 'This mode can inspect matching traffic from other apps and requires Mac certificate trust. The native explanation will appear before new trust is requested.\n');
-  write('Starting replaces any current ProxyFan capture. Other proxy settings are preserved.\n');
+  write(scope === 'app'
+    ? 'The shared proxy keeps running for other work. Other proxy settings are preserved.\n'
+    : 'Starting replaces any current ProxyFan capture. Other proxy settings are preserved.\n');
   if (!/^(y|yes)$/i.test((await ask('Start capture? [y/N]: ')).trim())) return { status: 'cancelled' };
   const status = await call('get_proxy_status', {});
   const port = status.port ?? 8080;
@@ -101,7 +103,10 @@ export async function runCaptureSetup({ ask, write, call }) {
     write('Capture is ready. Run the app action, then ask your agent to inspect its requests.\n');
     return result;
   } catch (error) {
-    await call(scope === 'app' ? 'stop_app_capture' : 'stop_proxy', {}).catch(() => {});
+    // A capture of a different app belongs to someone else; leave it running.
+    if (!(scope === 'app' && error?.code === 'CAPTURE_ALREADY_RUNNING')) {
+      await call(scope === 'app' ? 'stop_app_capture' : 'stop_proxy', {}).catch(() => {});
+    }
     throw error;
   }
 }

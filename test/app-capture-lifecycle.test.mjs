@@ -331,3 +331,13 @@ test('repeated start for the same target stays a reuse after expiry restarts not
   assert.equal(again.reused, undefined);
   assert.equal(again.status, 'capturing_app');
 });
+
+test('another agent\'s routing claim does not block the owner from ending its own app capture', async t => {
+  const f = await fixture(t);
+  await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
+  await f.tools.set_proxy_routing({ domains: ['api.peer.test'], pac_port: 0 }, peer);
+  await start(f, { force: true });
+  assert.equal((await f.tools.stop_app_capture({}, owner)).status, 'app_capture_stopped');
+  // The whole proxy is still protected by the peer's claim.
+  await assert.rejects(f.tools.stop_proxy({}, owner), { code: 'OTHER_CLIENTS_ACTIVE' });
+});

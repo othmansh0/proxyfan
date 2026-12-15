@@ -89,3 +89,19 @@ test('chat onboarding does not infer broad interception permission from an API U
   const domains = gettingStarted({ url: 'https://api.example.com', capture_scope: 'domains' }, state);
   assert.equal(domains.next_calls.at(-1).arguments.domains[0], 'api.example.com');
 });
+
+test('the wizard leaves another app\'s capture running when its own start is refused', async () => {
+  const { calls, options } = wizard(['', '', '', '', 'y'], {
+    start_app_capture: () => { throw Object.assign(new Error('Another app is being captured.'), { code: 'CAPTURE_ALREADY_RUNNING' }); },
+  });
+  await assert.rejects(runCaptureSetup(options), { code: 'CAPTURE_ALREADY_RUNNING' });
+  assert.ok(!calls.some(item => ['stop_app_capture', 'stop_proxy'].includes(item.tool)));
+});
+
+test('the wizard cleans up its own failed app capture start', async () => {
+  const { calls, options } = wizard(['', '', '', '', 'y'], {
+    start_app_capture: () => { throw Object.assign(new Error('Simulator TLS verification failed.'), { code: 'SIMULATOR_TLS_VERIFICATION_FAILED' }); },
+  });
+  await assert.rejects(runCaptureSetup(options), { code: 'SIMULATOR_TLS_VERIFICATION_FAILED' });
+  assert.equal(calls.at(-1).tool, 'stop_app_capture');
+});

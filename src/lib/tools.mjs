@@ -110,7 +110,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   // renewal or another client's clear must not rewrite or clear it meanwhile.
   let appCaptureStarting = false;
   const routingController = () => controller ??= createRoutingController({ claims, pacServer,
-    networkService, proxyPort: () => engine.port, pacPort: routingOptions.pac_port ?? pacPort,
+    networkService, proxyPort: () => engine.port, pacPort: () => routingOptions.pac_port ?? pacPort,
     run, select: service => select ? select(routingOptions.network_service ?? service)
       : pickActiveNetworkService(routingOptions.network_service ?? service),
     now, setTimer, clearTimer, paused: () => appCaptureStarting || Boolean(appGateway) });
@@ -119,9 +119,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   engine.breakpointScope = createBreakpointScope({ listClaims: () => claims.listClaims(),
     isAlive: id => id !== LEGACY_CLIENT_ID && Boolean(clientRegistry?.isAlive(id)), now });
   engine.breakpointScope({});
-  async function guardGlobal(args, context, { appCapture = false } = {}) {
+  async function guardGlobal(args, context, { appCapture = false, routingClaims = true } = {}) {
     if (args.force === true) return;
-    const ids = new Set((await claims.listClaims()).filter(c => c.client_id !== owner(context).client_id
+    // Ending only the app capture re-syncs other clients' claims, so they don't block it.
+    const ids = new Set((routingClaims ? await claims.listClaims() : []).filter(c => c.client_id !== owner(context).client_id
       && c.client_id !== LEGACY_CLIENT_ID && clientRegistry?.isAlive(c.client_id)).map(c => c.client_id));
     // Only the owner or a participant may end an app capture another live client uses.
     const me = owner(context).client_id;
@@ -719,7 +720,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   }
 
   async function stop_app_capture(args = {}, context = {}) {
-    await guardGlobal(args, context, { appCapture: true });
+    await guardGlobal(args, context, { appCapture: true, routingClaims: false });
     const stopped = await endAppCapture();
     return { status: stopped ? 'app_capture_stopped' : 'not_active', proxy_running: engine.isRunning(), routing: await routingStatus() };
   }

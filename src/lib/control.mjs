@@ -26,7 +26,7 @@ const READ_ONLY_TOOL_NAMES = new Set(MCP_TOOLS.filter((tool) => tool.annotations
 export const SERIAL_TOOL_NAMES = new Set([
   'acquire_capture_lease', 'release_capture_lease', 'finish_capture_task', 'toggle_recording', 'import_har', 'restart_sim_apps',
   'start_proxy', 'stop_proxy', 'set_proxy_routing', 'clear_proxy_routing',
-  'start_app_capture',
+  'start_app_capture', 'stop_app_capture',
   'setup_host_certificate', 'remove_host_certificate', 'setup_simulator_certificate',
   'rotate_certificate_authority',
   'setup_xcode_preview_certificate', 'trust_ca_on_simulators',

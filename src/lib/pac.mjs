@@ -473,7 +473,8 @@ export function createRoutingController({ claims, pacServer, proxyPort, pacPort,
           pacServer.setBody(body);
           await patchState({ domains, routing_mode: 'claims', routing_expires_at: rows.map(c => c.expires_at).sort()[0] });
         } else {
-          await applyValidatedPacRouting({ ...commandOptions, domains, proxyPort: targetPort, pacPort,
+          await applyValidatedPacRouting({ ...commandOptions, domains, proxyPort: targetPort,
+            pacPort: typeof pacPort === 'function' ? pacPort() : pacPort,
             select: async () => service, replaceExisting: options.replaceExisting, manageLease: false,
             signal, deadline: options.deadline, timeoutCapMs: options.timeoutCapMs, routingMode: 'claims',
             expectedAutoProxy: options.expectedAutoProxy, priorAutoProxyOverride: options.priorAutoProxyOverride });
