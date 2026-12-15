@@ -60,8 +60,9 @@ export class WebSocketStore {
   // Mockttp event adapter methods. They intentionally accept the source event
   // unchanged, including the normal { id, ... } convention used by request,
   // accepted, message-received, message-sent, close, and error callbacks.
-  onRequest(event = {}) {
+  onRequest(event = {}, attribution = null) {
     const connection = this.#ensure(event);
+    if (attribution) Object.assign(connection, normalizeAttribution(attribution));
     connection.request = normalizeRequest(event, this.clock);
     connection.updated_at = nowIso(this.clock);
     this.#persist(connection);
@@ -262,6 +263,7 @@ export class WebSocketStore {
       accepted: null,
       close: null,
       error: null,
+      ...normalizeAttribution(),
       next_message_sequence: 1,
       dropped_message_count: 0,
       messages: [],
@@ -287,6 +289,7 @@ export class WebSocketStore {
       created_at: validIso(raw.created_at) ?? nowIso(this.clock), updated_at: validIso(raw.updated_at) ?? nowIso(this.clock),
       opened_at: validIso(raw.opened_at), closed_at: validIso(raw.closed_at), request: raw.request ? normalizeStoredRequest(raw.request) : null,
       accepted: raw.accepted ? normalizeStoredAccepted(raw.accepted) : null, close: raw.close ?? null, error: raw.error ?? null,
+      ...normalizeAttribution(raw),
       next_message_sequence: Math.max(maxSequence + 1, Number.isInteger(raw.next_message_sequence) ? raw.next_message_sequence : 1),
       dropped_message_count: Math.max(0, Number(raw.dropped_message_count) || 0), messages: messages.slice(-this.maxMessagesPerConnection),
     };
@@ -535,10 +538,10 @@ function applyFrameMutation(messages, mutation = {}) {
 // Object.entries(mockttpWebSocketHandlers(store))) await server.on(name, handler).
 // Mockttp has no websocket-error event; callers can attach `onError` to an
 // appropriate transport diagnostic source if it can be correlated to streamId.
-export function mockttpWebSocketHandlers(store) {
+export function mockttpWebSocketHandlers(store, { attribute = null } = {}) {
   if (!(store instanceof WebSocketStore)) throw new TypeError('store must be a WebSocketStore');
   return {
-    'websocket-request': (event) => store.onRequest(event),
+    'websocket-request': (event) => store.onRequest(event, attribute?.(event)),
     'websocket-accepted': (event) => store.onAccepted(event),
     'websocket-message-received': (event) => store.onMessageReceived(event),
     'websocket-message-sent': (event) => store.onMessageSent(event),
@@ -632,6 +635,11 @@ function deserializeMessage(raw) {
     data: { type: data.type, byte_size: Number.isFinite(data.byte_size) ? data.byte_size : payload.length, stored_byte_size: payload.length, truncated: Boolean(data.truncated), sha256: typeof data.sha256 === 'string' ? data.sha256 : crypto.createHash('sha256').update(payload).digest('hex'), ...(data.type === 'text' ? { text: data.text } : { base64: data.base64 }) },
   };
 }
+// Same ownership stamp as HTTP flows; snapshots written before it carry none.
+function normalizeAttribution(value = {}) {
+  return { owner_client: stringOrNull(value.owner_client), owner_task: stringOrNull(value.owner_task),
+    device_udid: stringOrNull(value.device_udid), attribution: stringOrNull(value.attribution) ?? 'unknown' };
+}
 function normalizeStoredRequest(value) { return { timestamp: validIso(value.timestamp) ?? new Date(0).toISOString(), method: stringOrNull(value.method) ?? 'GET', url: stringOrNull(value.url), protocol: stringOrNull(value.protocol), headers: cloneHeaders(value.headers) }; }
 function normalizeStoredAccepted(value) { return { timestamp: validIso(value.timestamp) ?? new Date(0).toISOString(), status_code: finiteInteger(value.status_code), headers: cloneHeaders(value.headers), protocol: stringOrNull(value.protocol) }; }
 function validIso(value) { return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null; }
@@ -665,6 +673,7 @@ function publicConnection(connection, includeSensitive = false) {
     accepted: connection.accepted && { ...connection.accepted, headers: includeSensitive ? cloneHeaders(connection.accepted.headers) : redactWebSocketHeaders(connection.accepted.headers) },
     close: connection.close && { ...connection.close },
     error: connection.error && { ...connection.error },
+    ...normalizeAttribution(connection),
     next_message_sequence: connection.next_message_sequence,
     retained_message_count: connection.messages.length,
     dropped_message_count: connection.dropped_message_count,
