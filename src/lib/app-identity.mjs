@@ -28,6 +28,7 @@ function reinstallCandidate(actual, selected) {
 export function createAppClassifier({
   appPath, resolveAppPath, verifyProcess = async () => true,
   execute = executeFile, realpath = fs.realpath, maxPending = 128,
+  verifyTtlMs = 30_000, maxVerified = 256,
 }) {
   let selectedPath = path.resolve(appPath);
   let draining = false;
@@ -37,6 +38,22 @@ export function createAppClassifier({
   const reasons = {};
   let lastUnknownAt = null;
   let pathRefreshes = 0;
+  // `simctl spawn` results, keyed by pid and executable path so a reused pid
+  // running another binary is checked again. Concurrent connections share one
+  // in-flight check; failures are not kept, so they stay fail-open.
+  const verified = new Map();
+  const verify = (pid, executable) => {
+    const key = `${pid}\0${executable}`;
+    const hit = verified.get(key);
+    if (hit && Date.now() - hit.at < verifyTtlMs) return hit.result;
+    verified.delete(key);
+    while (verified.size && verified.size >= maxVerified) verified.delete(verified.keys().next().value);
+    const entry = { at: Infinity, result: Promise.resolve().then(() => verifyProcess(pid)) };
+    entry.result.then(() => { entry.at = Date.now(); },
+      () => { if (verified.get(key) === entry) verified.delete(key); });
+    verified.set(key, entry);
+    return entry.result;
+  };
 
   function finish(job, identity, reason) {
     if (job.queued) { pending -= 1; job.queued = false; }
@@ -51,6 +68,9 @@ export function createAppClassifier({
   async function drain() {
     // Each batch gets a fresh socket snapshot. Do not cache owner/PID decisions
     // across batches: ports and process IDs can be reused after an app exits.
+    // Only the slow process check is cached (see `verify`). Batches wait for
+    // the socket lookup alone: a connection's own classification never holds
+    // up the next batch, so a slow check cannot stall unrelated connections.
     while (queue.length) {
       const batch = queue.splice(0, maxPending);
       const groups = Map.groupBy(batch, (job) => job.socket.localPort);
@@ -82,12 +102,12 @@ export function createAppClassifier({
               // the path also proves the device. Runtime (system) apps are shared
               // by every Simulator of that runtime and still need the process check.
               if (simulatorDeviceUdid(selected)) return 'selected';
-              return await verifyProcess(pid) ? 'selected' : 'other';
+              return await verify(pid, actual) ? 'selected' : 'other';
             }
             if (!resolveAppPath || !reinstallCandidate(actual, selected ?? selectedPath)) return 'other';
             // A Simulator reinstall can replace the app container. Re-resolve
             // only after verifying the selected Simulator and bundle process.
-            if (!await verifyProcess(pid)) return 'other';
+            if (!await verify(pid, actual)) return 'other';
             refresh ??= Promise.resolve().then(resolveAppPath).then((value) => {
               selectedPath = path.resolve(value);
               pathRefreshes += 1;
@@ -97,13 +117,12 @@ export function createAppClassifier({
             return path.dirname(actual) === selected ? 'selected' : 'other';
           } catch { return 'unknown'; }
         };
-        await Promise.all(jobs.map(async (job) => {
+        for (const job of jobs) {
           const pid = findConnectionOwner(stdout, job.socket.remotePort, port);
-          if (!pid) { finish(job, 'unknown', 'socket_owner_missing'); return; }
+          if (!pid) { finish(job, 'unknown', 'socket_owner_missing'); continue; }
           if (!processes.has(pid)) processes.set(pid, inspect(pid));
-          const identity = await processes.get(pid);
-          finish(job, identity, 'process_verification_failed');
-        }));
+          void processes.get(pid).then((identity) => finish(job, identity, 'process_verification_failed'));
+        }
       }
     }
     draining = false;
