@@ -149,14 +149,16 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (!['mine', 'all'].includes(mode)) throw new Error('scope must be mine or all');
     const rows = mode === 'mine' ? (await claims.listClaims()).filter(c => c.client_id === client_id) : [];
     const devices = [...new Set(rows.flatMap(c => c.device_udids ?? []))];
-    // App-only capture stamps its flows with the selected Simulator. They
-    // belong to the agent(s) that started or joined it; a capture started
-    // without a client identity (the setup wizard) is shared.
-    if (mode === 'mine' && appScope && appCaptureVisibleTo(client_id) && !devices.includes(appScope.device_id)) devices.push(appScope.device_id);
+    // App-only capture flows (attribution 'app') belong to the agent that
+    // started the capture (owner_client) and the agents that joined it; a
+    // capture started without a client identity (the setup wizard) is shared.
+    const app_grants = mode === 'mine' ? await appCaptureGrants(client_id) : [];
+    const appVisible = flow => flow.attribution === 'app' && (flow.owner_client == null || app_grants.some(g => g.owner_client === flow.owner_client
+      && (g.owner_task ?? null) === (flow.owner_task ?? null) && g.device_udid === flow.device_udid));
     const domains = [...new Set(rows.flatMap(c => c.domains))];
     const hosts = domains.map(d => new RegExp('^' + d.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.') + '$', 'i'));
-    return { mode, client_id, devices, domains, predicate: flow => mode === 'all' || flow.owner_client === client_id ||
-      devices.includes(flow.device_udid) || ((!flow.attribution || ['unknown', 'ambiguous'].includes(flow.attribution)) && hosts.some(re => re.test(flow.request?.hostname ?? safeHostname(flow.request?.url) ?? ''))) };
+    return { mode, client_id, devices, domains, app_grants, predicate: flow => mode === 'all' || flow.owner_client === client_id ||
+      devices.includes(flow.device_udid) || appVisible(flow) || ((!flow.attribution || ['unknown', 'ambiguous'].includes(flow.attribution)) && hosts.some(re => re.test(flow.request?.hostname ?? safeHostname(flow.request?.url) ?? ''))) };
   }
   const scopeMeta = (scope, hidden_count = 0) => ({ scope_applied: scope.mode, hidden_count });
   async function scopedPage(args, scope) {
@@ -293,8 +295,25 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   let appGateway = null;
   let appScope = null;
   let appOwner = null; // { client_id, task_id } of the start_app_capture caller; null client_id = shared
-  const appParticipants = new Set();
+  // A joiner is recorded durably so the capture's evidence stays readable
+  // after it stops (and across daemon restarts).
+  const appParticipants = new class extends Set {
+    add(clientId) {
+      if (appOwner?.client_id && appScope && clientId !== appOwner.client_id && !this.has(clientId)) {
+        Promise.resolve(engine.sessionStore.recordAppCaptureParticipant?.({ client_id: clientId, owner_client: appOwner.client_id,
+          owner_task: appOwner.task_id ?? null, device_udid: appScope.device_id })).catch(() => {});
+      }
+      return super.add(clientId);
+    }
+  }();
   const appCaptureVisibleTo = (clientId) => !appOwner?.client_id || appParticipants.has(clientId);
+  async function appCaptureGrants(clientId) {
+    const grants = [...(await Promise.resolve(engine.sessionStore.listAppCaptureParticipants?.(clientId)).catch(() => null) ?? [])];
+    if (appOwner?.client_id && appScope && appParticipants.has(clientId)) {
+      grants.push({ owner_client: appOwner.client_id, owner_task: appOwner.task_id ?? null, device_udid: appScope.device_id });
+    }
+    return grants;
+  }
   function installAppRoute(gateway, deviceId) {
     const attribution = { owner_client: appOwner?.client_id ?? null, owner_task: appOwner?.task_id ?? null,
       device_udid: deviceId, attribution: 'app' };
@@ -1330,6 +1349,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return flows;
   }
 
+  // Same encoding as the session store's sequence cursors.
+  const flowCursor = (sessionId, sequence) => Buffer.from(JSON.stringify({ v: 1, s: sessionId, q: sequence })).toString('base64url');
   async function wait_for_flow(args = {}, context = {}) {
     const scope = await resolveScope(context, args.scope);
     let hidden = 0;
@@ -1338,6 +1359,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     let cursor = args.cursor ?? null;
     let sinceFlowId = args.since_flow_id ?? null;
     if (!cursor && !sinceFlowId && !args.include_existing) sinceFlowId = engine.flowOrder.at(-1) ?? null;
+    let lastPage = null;
     do {
       throwIfAborted(context.signal);
       const page = await scopedPage({
@@ -1350,22 +1372,25 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       hidden = page.hidden_count;
       const flow = page.flows.find((item) =>
         matchHost(item, args) && matchUrl(item, args) && matchMethod(item, args) && matchStatus(item, args));
+      // Resume from the matched flow, or from the last flow examined, so
+      // flows recorded between calls (or after a match) are never skipped.
       if (flow) return {
         ...scopeMeta(scope, hidden), matched: true,
         flow: flowSummary(flow, { includeSensitive: requireSensitiveAccess(args.include_sensitive ?? false) }),
-        next_cursor: page.next_cursor,
+        next_cursor: flowCursor(page.session.id, flow.sequence),
         snapshot_id: page.snapshot_id,
       };
-      if (page.next_cursor) {
-        cursor = page.next_cursor;
-        sinceFlowId = null;
-      } else if (page.flows.length) {
-        cursor = null;
-        sinceFlowId = page.flows.at(-1).id;
-      }
+      lastPage = page;
+      if (page.next_cursor) cursor = page.next_cursor;
+      else if (page.flows.length) cursor = flowCursor(page.session.id, page.flows.at(-1).sequence);
+      if (cursor) sinceFlowId = null;
       if (Date.now() >= deadline) break;
       await abortableDelay(Math.min(250, Math.max(10, deadline - Date.now())), context.signal);
     } while (Date.now() < deadline);
+    if (!cursor && lastPage?.session) {
+      const since = sinceFlowId ? await engine.sessionStore.getFlow({ sessionId: lastPage.session.id, flowId: sinceFlowId }) : null;
+      if (since || !sinceFlowId) cursor = flowCursor(lastPage.session.id, since?.sequence ?? 0);
+    }
     return { ...scopeMeta(scope, hidden), matched: false, timed_out: true, timeout_ms: timeoutMs, next_cursor: cursor };
   }
 

@@ -150,6 +150,14 @@ export class SessionStore {
           ON flows(session_id, method, sequence);
         CREATE INDEX IF NOT EXISTS flows_session_status_sequence
           ON flows(session_id, status_code, sequence);
+        CREATE TABLE IF NOT EXISTS app_capture_participants (
+          client_id TEXT NOT NULL,
+          owner_client TEXT NOT NULL,
+          owner_task TEXT NOT NULL DEFAULT '',
+          device_udid TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (client_id, owner_client, owner_task, device_udid)
+        );
       `);
       const check = this.#prepare('PRAGMA quick_check').get();
       const checkValue = check?.quick_check ?? Object.values(check ?? {})[0];
@@ -379,6 +387,22 @@ export class SessionStore {
       next_cursor: hasMore ? encodeCursor(id, lastSequence) : null,
       snapshot_id: `${id}:${Number(session.next_sequence) - 1}`,
     };
+  }
+
+  // Agents that joined another agent's app-only capture keep reading its
+  // evidence after it stops. Keyed by capture owner, task and Simulator.
+  async recordAppCaptureParticipant({ client_id, owner_client, owner_task = null, device_udid }) {
+    await this.init();
+    return this.#mutate(() => {
+      this.#prepare(`INSERT INTO app_capture_participants(client_id, owner_client, owner_task, device_udid, created_at)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`).run(client_id, owner_client, owner_task ?? '', device_udid, iso(this.clock()));
+    });
+  }
+
+  async listAppCaptureParticipants(clientId) {
+    await this.init(); await this.#readBarrier();
+    return this.#prepare('SELECT owner_client, owner_task, device_udid FROM app_capture_participants WHERE client_id = ?').all(clientId)
+      .map(row => ({ owner_client: row.owner_client, owner_task: row.owner_task || null, device_udid: row.device_udid }));
   }
 
   // Scope selection and counts use indexed metadata only; bodies are fetched only
@@ -1112,5 +1136,9 @@ function scopeSql(scope) {
     clauses.push(`(attribution IN ('unknown', 'ambiguous') AND (${scope.domains.map(() => 'LOWER(hostname) GLOB ?').join(' OR ')}))`);
     params.push(...scope.domains);
   }
+  // App-only capture flows: shared captures (no owner) and captures the caller joined.
+  const grants = scope.app_grants ?? [];
+  clauses.push(`(attribution = 'app' AND (owner_client IS NULL${grants.map(() => " OR (owner_client = ? AND COALESCE(owner_task, '') = ? AND device_udid = ?)").join('')}))`);
+  for (const grant of grants) params.push(grant.owner_client, grant.owner_task ?? '', grant.device_udid);
   return { sql: `COALESCE((${clauses.join(' OR ')}), 0)`, params };
 }

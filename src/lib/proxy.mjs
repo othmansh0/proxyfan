@@ -676,13 +676,28 @@ export class ProxyEngine {
   }
 
   async #attachWebSocketHandlers() {
-    for (const [event, handler] of Object.entries(mockttpWebSocketHandlers(this.webSocketStore))) {
+    const attribute = req => this.#webSocketAttribution(req);
+    for (const [event, handler] of Object.entries(mockttpWebSocketHandlers(this.webSocketStore, { attribute }))) {
       try {
         await this.server.on(event, async (payload) => {
           handler(payload);
           await this.#flushWebSocketStore();
         });
       } catch { /* feature unavailable in this Mockttp build */ }
+    }
+  }
+
+  // Stamp a WebSocket upgrade the way HTTP flows are stamped on request.
+  #webSocketAttribution(req) {
+    try {
+      const route = this.#routedApp(req);
+      if (route) return route.attribution();
+      const socket = this.captureSockets.get(req.remotePort ?? req.remote_port);
+      const device = socket ? this.deviceResolver(socket) : null;
+      return this.attributeFlow(req.hostname ?? new URL(req.url).hostname, device);
+    } catch {
+      increment('proxy.attribution_degraded');
+      return { owner_client: null, owner_task: null, device_udid: null, attribution: 'unknown' };
     }
   }
 
@@ -997,7 +1012,9 @@ export class ProxyEngine {
       .map((rule) => {
         const evaluation = evaluateRule(rule, normalizedRequest);
         if (rule.match_scope === 'mine') {
-          const inScope = this.breakpointScope({ owner: rule.owner, hostname: new URL(normalizedRequest.url).hostname,
+          // Like the live matcher, the active app capture decides for its own Simulator.
+          const appRoute = request.device_udid && this.appRoute?.attribution().device_udid === request.device_udid ? this.appRoute : null;
+          const inScope = appRoute ? appRoute.inScope(rule.owner) : this.breakpointScope({ owner: rule.owner, hostname: new URL(normalizedRequest.url).hostname,
             device_udid: request.device_udid ?? null });
           evaluation.criteria.push(matchCriterion('match_scope', inScope, 'mine'));
           evaluation.matched &&= inScope;
