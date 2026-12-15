@@ -47,6 +47,25 @@ async function routingCommand(run, args, { loadavg = os.loadavg, cores = os.avai
 }
 
 const PAC_FILE = path.join(STATE_DIR, 'proxy.pac');
+// A rollback gets its own budget: the apply's signal or deadline may be spent.
+const ROLLBACK_BUDGET_MS = 30000;
+// Node timers run on a clock that stops while the Mac sleeps. Wait at most this
+// long at a time, then compare the wall clock with the recorded expiry.
+export const LEASE_CHECK_MS = 30000;
+
+export function armLeaseTimer(holder, ms, fire, { now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  clearTimer(holder.leaseTimer);
+  const expiresAt = now() + ms;
+  const wait = () => {
+    holder.leaseTimer = setTimer(() => {
+      if (now() < expiresAt) return wait();
+      holder.leaseTimer = null;
+      fire();
+    }, Math.max(0, Math.min(expiresAt - now(), LEASE_CHECK_MS)));
+    holder.leaseTimer?.unref?.();
+  };
+  wait();
+}
 
 export { PAC_FILE };
 
@@ -70,11 +89,12 @@ function FindProxyForURL(url, host) {
 }
 
 export class PacServer {
-  constructor() {
+  constructor({ now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
     this.server = null;
     this.port = null;
     this.body = '';
     this.leaseTimer = null;
+    this.timers = { now, setTimer, clearTimer };
   }
 
   async start(port) {
@@ -116,7 +136,7 @@ export class PacServer {
   }
 
   async stop() {
-    clearTimeout(this.leaseTimer);
+    this.timers.clearTimer(this.leaseTimer);
     this.leaseTimer = null;
     if (!this.server) return;
     const closed = new Promise((resolve) => this.server.close(() => resolve()));
@@ -129,14 +149,12 @@ export class PacServer {
   setBody(body) { this.body = body; }
 
   setLease(ms, restore = () => clearPacRouting({ pacServer: this })) {
-    clearTimeout(this.leaseTimer);
-    this.leaseTimer = setTimeout(() => {
+    armLeaseTimer(this, ms, () => {
       restore().catch((error) => {
         this.body = 'function FindProxyForURL() { return "DIRECT"; }';
         process.stderr.write(`[proxyfan] routing lease cleanup failed: ${error.message}\n`);
       });
-    }, ms);
-    this.leaseTimer.unref?.();
+    }, this.timers);
   }
 }
 
@@ -287,7 +305,7 @@ async function applyValidatedPacRouting({ domains, networkService, pacPort, prox
     if (manageLease) pacServer.setLease?.(durationSeconds * 1000, () => clearPacRouting({ pacServer, run }));
     return { networkService: service, pacUrl, domains, fail_open: true, expires_at: new Date(Date.now() + durationSeconds * 1000).toISOString() };
   } catch (error) {
-    try { await clearPacRouting({ pacServer, run }); }
+    try { await clearPacRouting({ pacServer, run: rawRun, loadavg, cores, deadline: performance.now() + ROLLBACK_BUDGET_MS }); }
     catch (cleanup) {
       pacServer.setBody('function FindProxyForURL() { return "DIRECT"; }');
       error.details = { rollback_error: cleanup.message, recovery_state_retained: true };
@@ -312,10 +330,17 @@ export async function clearPacRouting({ pacServer, networkService, recoverStale 
   const current = await getAutoProxyState(service, run);
   if (current.unreadable) throw Object.assign(new Error('Cannot read current PAC settings; recovery state retained.'), { code: 'ROUTING_READ_FAILED' });
   // Leave changes made by a VPN, another proxy, or the user alone.
-  const stillOwned = current.url === persisted.pac_url && (current.enabled || persisted.routing_phase === 'applying');
-  if (stillOwned) {
-    const prior = persisted.prior_auto_proxy ?? { enabled: false, url: '' };
-    await run(NETWORKSETUP, ['-setautoproxyurl', service, prior.url ?? '']);
+  const stillOwned = current.url === persisted.pac_url && (current.enabled || ['applying', 'restoring'].includes(persisted.routing_phase));
+  const prior = persisted.prior_auto_proxy ?? { enabled: false, url: '' };
+  // A restore that stopped between its two commands left the prior URL with
+  // our enabled flag: finish it rather than report an external change.
+  const unfinished = !stillOwned && persisted.routing_phase === 'restoring' &&
+    current.url === (prior.url ?? '') && current.enabled !== Boolean(prior.enabled);
+  if (stillOwned || unfinished) {
+    if (stillOwned) {
+      await patchState({ routing_phase: 'restoring' });
+      await run(NETWORKSETUP, ['-setautoproxyurl', service, prior.url ?? '']);
+    }
     await run(NETWORKSETUP, ['-setautoproxystate', service, prior.enabled ? 'on' : 'off']);
     if (verifyRestore) {
       const actual = await getAutoProxyState(service, run);
@@ -326,7 +351,7 @@ export async function clearPacRouting({ pacServer, networkService, recoverStale 
   }
   if (pacServer) await pacServer.stop();
   await patchState({ routing_active: false, routing_phase: null, routing_expires_at: null, cleared_at: new Date().toISOString() });
-  return { networkService: service ?? null, status: stillOwned ? 'restored' : 'changed_externally' };
+  return { networkService: service ?? null, status: stillOwned || unfinished ? 'restored' : 'changed_externally' };
 }
 
 // Persist independently of state.json so reconciliation cannot erase intent.
@@ -411,8 +436,10 @@ export function createRoutingController({ claims, pacServer, proxyPort, pacPort,
     if (timer !== null) clearTimer(timer);
     timer = null;
     if (stopped || !rows.length) return;
-    const delay = Math.max(0, Math.min(...rows.map(c => Date.parse(c.expires_at))) - new Date(now()).getTime());
-    timer = setTimer(() => serialize(async () => { await sweep(); return syncInternal({}, 'expiry'); }).catch(async error => {
+    const expiry = Math.min(...rows.map(c => Date.parse(c.expires_at)));
+    const delay = Math.max(0, expiry - new Date(now()).getTime());
+    // Wait at most LEASE_CHECK_MS, so sleep cannot stretch expiry; re-arm if early.
+    timer = setTimer(() => new Date(now()).getTime() < expiry ? arm(rows) : serialize(async () => { await sweep(); return syncInternal({}, 'expiry'); }).catch(async error => {
       await emit('routing_sync_failed', { code: error.code ?? 'ROUTING_SYNC_FAILED', message: error.message });
       // Keep recovery live after a transient command failure, without a busy loop.
       if (timer !== null) clearTimer(timer);
@@ -421,7 +448,7 @@ export function createRoutingController({ claims, pacServer, proxyPort, pacPort,
         timer = setTimer(() => controller.sync().catch(() => {}), 1000);
         timer?.unref?.();
       }
-    }), delay);
+    }), Math.min(delay, LEASE_CHECK_MS));
     timer?.unref?.();
   }
   async function syncInternal(options = {}, reason = 'sync') {

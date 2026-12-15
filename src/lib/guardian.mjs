@@ -64,9 +64,9 @@ export function createGuardian({ read = readState, readPid = readPidFile, handsh
   isAlive = alive, acquire = acquireRuntime, restore = clearPacRouting,
   run = exec, signal = process.kill.bind(process), intent = writeShutdownIntent,
   record = recordRuntimeEvent, log = logLine, now = Date.now, loadavg = os.loadavg, cores = coreCount,
-  unhealthyMs = 30000, killAfterMs = 25000, shouldTerminate = healthTimeoutPolicy,
+  unhealthyMs = 30000, killAfterMs = 25000, shouldTerminate = healthTimeoutPolicy, sleepGapMs = Infinity,
 } = {}) {
-  let failingPid = null, failureSince = null, termination = null;
+  let failingPid = null, failureSince = null, termination = null, lastTickEnd = null;
   let unreachableSince = null, livenessSeen = false, previousFlows = null, lastSlowAt = null;
   const lastFailureEvent = new Map();
   const resetFailure = () => {
@@ -103,6 +103,9 @@ export function createGuardian({ read = readState, readPid = readPidFile, handsh
     return { action: 'owner_exited' };
   };
   return async () => {
+    // A gap far beyond the tick interval means the Mac slept. Nothing was
+    // probed meanwhile, so restart the failure windows instead of counting it.
+    if (lastTickEnd !== null && now() - lastTickEnd > sleepGapMs) resetFailure();
     try {
       // Finish pending termination even if shutdown cleared state or a new owner started.
       if (termination) {
@@ -216,6 +219,6 @@ export function createGuardian({ read = readState, readPid = readPidFile, handsh
       if (error?.guardianStep) return { action: 'step_failed', step: error.guardianStep };
       await reportFailure('tick', error, now());
       return { action: 'step_failed', step: 'tick' };
-    }
+    } finally { lastTickEnd = now(); }
   };
 }
