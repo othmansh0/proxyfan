@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+iOS Simulator hardening: fixes from a second audit of app-only capture, certificates, routing and evidence.
+
+- **App capture ends cleanly.** When its duration runs out, Mac routing is restored, the app gateway stops, and other agents' routing claims work again. Before, the capture stayed half alive and every `set_proxy_routing` and `start_proxy` failed with `APP_CAPTURE_ACTIVE` until the whole proxy was stopped.
+- **New `stop_app_capture` tool.** It ends app capture without stopping the shared proxy, reverse proxies or other agents' work. `finish_capture_task` also ends an app capture its own task started. `proxyfan setup` no longer stops the shared proxy before app capture.
+- **Your capture is yours.** Another agent can no longer end your app capture with `stop_proxy`, `stop_app_capture` or `toggle_recording` unless it passes `force: true`.
+- **WebSockets belong to their agent.** WebSocket connections captured through app capture are attributed to the capturing agent and Simulator, so default `scope: "mine"` reads and scoped `clear_session` include them.
+- **Evidence scoping.** The default scope no longer shows another agent's earlier app-only flows from the same Simulator. App-only evidence stays readable after the capture stops and after a daemon restart, for its owner, for agents that joined, and for everyone when the capture had no owner (the setup wizard).
+- **`wait_for_flow` no longer misses requests.** It always returns a `next_cursor`; passing it to the next call sees every flow recorded since.
+- **No Mac-wide stall.** A slow Simulator process check (system apps such as Safari) delays only that app's own connections, and its result is reused for 30 seconds.
+- **Routing survives a slow guardian.** A slow answer from the guardian's PAC host no longer breaks routing until the daemon restarts. A restore that failed halfway is completed on the next attempt, so a proxy you had turned off is not left on. Routing is restored after a cancelled or timed-out apply. Leases and claim expiry are enforced on time after the Mac wakes, and the guardian no longer counts sleep as daemon failure.
+- **Certificates.** `rotate_certificate_authority` resets the CA key with the certificate, and the Simulator watcher imports the new CA on Simulators it already handled. Certificate setup, `trust_ca_on_simulators` and the watcher skip watchOS, tvOS and visionOS Simulators unless you name them, and `start_proxy` with `auto_setup` is blocked only by the Simulators you named.
+- **`restart_sim_apps` needs a target.** Pass `udid`, `bundle_id` or `all: true`; an empty call no longer restarts every app on every booted Simulator. Results report shut-down, unknown and failed devices instead of claiming success.
+- **Simulator state.** `setup_simulator_certificate` no longer shuts down a Simulator you are booting, and with `boot_shutdown` it needs `device_ids`. A failed app restart no longer marks an imported CA as failed.
+- **Diagnosis.** During app capture, `diagnose_ios_capture` counts only the selected app's traffic. It warns that HTTPS to an IP-address host cannot be intercepted (`IP_LITERAL_HOST_NOT_INTERCEPTABLE`).
+- App capture uses the daemon's configured PAC port and network service; `set_proxy_routing`'s `pac_port` is honoured; `get_proxy_status` and `get_started` see your own task lease; `test_rule` agrees with live matching for `match_scope: "mine"` rules.
+- An explicit `developer_dir` accepts an `Xcode.app` path and reports an error instead of silently using another Xcode.
+- Guidance and docs lead iOS work with `start_app_capture` and `stop_app_capture`, use `npx proxyfan setup`, and state that web views, background URL sessions and app extensions are not captured by app-only capture.
+- `analyze-capture` accepts Proxy Mate session exports.
+
 ## 0.11.2 — 2026-12-14
 
 iOS Simulator app-only capture fixes.
