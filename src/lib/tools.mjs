@@ -135,7 +135,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     const devices = args.udid ? [args.udid] : await claimedDevices(context);
     if (!devices.length) return restartApps({ ...args });
     const reports = await Promise.all(devices.map(udid => restartApps({ ...args, udid })));
-    return { restarted: reports.flatMap(r => r.restarted ?? []), failed: reports.flatMap(r => r.failed ?? []) };
+    return { ok: reports.every(r => r.ok !== false), restarted: reports.flatMap(r => r.restarted ?? []), failed: reports.flatMap(r => r.failed ?? []),
+      devices: reports.flatMap(r => r.devices ?? []),
+      skipped: reports.flatMap((r, i) => r.skipped ? [{ udid: devices[i], reason: r.skipped }] : []),
+      ...(reports.find(r => r.preflight) ? { preflight: reports.find(r => r.preflight).preflight } : {}) };
   }
   async function resolveScope(context = {}, requestedScope) {
     const client_id = context.client_id ?? LEGACY_CLIENT_ID;
@@ -773,6 +776,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   const restartAppsDefault = args => args.restart_apps ?? Boolean(args.bundle_id);
 
   async function setup_simulator_certificate(args = {}, context = {}) {
+    // Booting devices one by one is slow and unbounded without named targets.
+    if (args.boot_shutdown && !args.device_ids?.length) throw Object.assign(new Error('boot_shutdown=true requires explicit device_ids.'), {
+      code: 'DEVICE_IDS_REQUIRED', retryable: false, recovery: ['Pass the UDIDs to boot in device_ids, or omit boot_shutdown.'],
+    });
     const restart_apps = restartAppsDefault(args);
     if (restart_apps) await guardGlobal(args, context);
     const devices = args.device_ids ?? await claimedDevices(context);
@@ -860,6 +867,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     const [certificate, state] = await Promise.all([get_certificate_status(args), readState()]);
     const actualPac = state?.network_service ? await getAutoProxyState(state.network_service) : null;
     const gateway = appGateway?.status() ?? null;
+    // During app capture only the selected app's flows on its Simulator count.
+    const capturedFlows = appScope?.mode === 'app'
+      ? [...engine.flows.values()].filter(flow => flow.attribution === 'app' && flow.device_udid === appScope.device_id).length
+      : engine.flows.size;
     const checks = {
       proxy_running: engine.isRunning(),
       recording: engine.recording,
@@ -870,7 +881,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       app_capture_coverage_degraded: gateway?.coverage_degraded ?? false,
       simulator_tooling_ready: certificate.xcode?.ok ?? false,
       booted_simulators: certificate.booted_simulators?.length ?? 0,
-      captured_flows: engine.flows.size,
+      captured_flows: capturedFlows,
     };
     const diagnostics = engine.diagnostics.slice(-30);
     const tlsFailures = diagnostics.filter((item) => item.kind === 'tls-client-error');
@@ -887,8 +898,11 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (checks.simulator_tooling_ready && checks.booted_simulators === 0) findings.push(finding('NO_BOOTED_SIMULATOR', 'Boot the target Simulator, then run setup_simulator_certificate.', 'warning'));
     if (tlsFailures.length) findings.push(finding('TLS_HANDSHAKE_FAILURE', 'The client reached the proxy but TLS failed. Check CA trust first, then certificate pinning or a custom trust evaluator.', 'error', { count: tlsFailures.length }));
     if (passthroughs.length) findings.push(finding('TLS_PASSTHROUGH_ACTIVE', 'Some TLS connections were intentionally passed through without decryption.', 'info', { count: passthroughs.length }));
-    if (checks.proxy_running && checks.recording && engine.flows.size === 0 && tlsFailures.length === 0) {
+    if (checks.proxy_running && checks.recording && capturedFlows === 0 && tlsFailures.length === 0) {
       findings.push(finding('NO_REQUEST_OBSERVED', 'No request reached the proxy. Check URLSession cache, localhost bypass, VPN, Flutter/custom proxy behavior, or URLSessionWebSocketTask SOCKS routing.', 'warning'));
+    }
+    if (args.hostname && (await import('node:net')).isIP(args.hostname.replace(/^\[(.*)\]$/, '$1'))) {
+      findings.push(finding('IP_LITERAL_HOST_NOT_INTERCEPTABLE', `${args.hostname} is an IP address. TLS interception of IP-literal hosts is not supported: the proxy presents a certificate for localhost, so HTTPS to this host fails even when the CA is trusted. CA trust is not the cause; use a hostname, or add the host to tls_passthrough to let it through uninspected.`, 'warning'));
     }
     if (args.hostname && engine.tlsPassthrough.some((value) => hostnameMatches(value, args.hostname))) {
       findings.push(finding('HOSTNAME_PASSTHROUGH', `${args.hostname} is configured for TLS passthrough.`, 'warning'));
@@ -942,7 +956,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       ? { removed: false, skipped: true }
       : await removeHostCertificate(CA_CERT);
     const rotation = await rotateCA({ archivePrivateKey: args.archive_private_key === true });
+    // Reset the pair together: a custom key left behind no longer matches.
     engine.caCertPath = CA_CERT;
+    engine.caKeyPath = path.join(CA_DIR, 'key.pem');
     return {
       ...rotation,
       old_host_trust: hostRemoval,
@@ -956,6 +972,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   async function restart_sim_apps_tool(args = {}, context = {}) {
     await guardGlobal(args, context);
+    if (!args.udid && !args.bundle_id && args.all !== true) throw Object.assign(new Error('restart_sim_apps needs a udid or bundle_id, or all: true to restart every running app on your claimed (or every booted) Simulator.'), {
+      code: 'RESTART_TARGET_REQUIRED', retryable: false,
+      recovery: ['Pass bundle_id for the app under test, udid for one Simulator, or all: true to restart everything deliberately.'],
+    });
     return restartForCaller(args, context);
   }
 
@@ -2649,8 +2669,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (!preflight.ok) return { status: 'unavailable', preflight };
     simWatchStop = watchSimulators({
       interval: args.interval ?? 5000,
-      certPath: caCert,
+      // Read on every tick, so a rotated or changed CA reaches booted Simulators.
+      certPath: () => engine.caCertPath ?? caCert,
       developer_dir: preflight.developer_dir,
+      preflight,
       onResult: async (result) => {
         simWatcherEvents.push({ ...result, timestamp: new Date().toISOString() });
         if (simWatcherEvents.length > 50) simWatcherEvents.splice(0, simWatcherEvents.length - 50);

@@ -52,7 +52,9 @@ test('restarts default to caller devices using an injected Simulator operation',
   await store.upsertClaim({ ...owner, domains: ['api.test'], device_udids: [A], durationSeconds: 60 });
   const calls = [];
   const tools = makeTools({ engine: {}, pacServer: {}, restartApps: async args => { calls.push(args); return { restarted: [{ udid: args.udid }], failed: [] }; } });
-  await tools.restart_sim_apps({}, owner);
+  // Restarting every app needs a target or an explicit all: true.
+  await assert.rejects(tools.restart_sim_apps({}, owner), { code: 'RESTART_TARGET_REQUIRED' });
+  await tools.restart_sim_apps({ all: true }, owner);
   assert.deepEqual(calls.map(c => c.udid), [A]);
   await store.removeAllClaims();
 });

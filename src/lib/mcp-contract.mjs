@@ -543,7 +543,7 @@ export const MCP_TOOLS = Object.freeze([
   tool('stop_proxy', 'Stop the proxy, restore recorded PAC routing, and stop background watchers. Durable captured flows remain available.', { force: z.boolean().optional() }, OPEN_MUTATE, { longRunning: true }),
   tool('set_proxy_routing', 'Set your agent/task routing claim. PAC serves the union of all active claims; default duration is one hour.', setRoutingSchema, OPEN_MUTATE, { longRunning: true }),
   tool('clear_proxy_routing', 'Clear only your routing claim. Other agents keep routing active. Explicit scope all clears every claim.', { network_service: z.string().optional(), scope: z.enum(['mine', 'all']).optional() }, MUTATE, { longRunning: true }),
-  tool('trust_ca_on_simulators', 'Import the proxy CA on every currently booted iOS Simulator.', {}, ADD, { longRunning: true }),
+  tool('trust_ca_on_simulators', 'Import the proxy CA on every currently booted iOS Simulator. Booted watchOS, tvOS and visionOS Simulators are skipped.', {}, ADD, { longRunning: true }),
   tool('setup_simulator_certificate', 'Preflight Xcode and import the proxy CA on selected Simulators without erasing devices or resetting keychains. Relaunches only bundle_id when given; restart_apps=true without bundle_id relaunches every running app on the targeted Simulators.', {
     force: z.boolean().optional(),
     scope: z.enum(['booted', 'all_available']).optional(),
@@ -575,7 +575,8 @@ export const MCP_TOOLS = Object.freeze([
   }, MUTATE, { longRunning: true }),
   tool('restart_sim_apps', 'Terminate and relaunch one or all running iOS apps on a booted Simulator.', {
     force: z.boolean().optional(),
-    udid: z.string().optional(), bundle_id: z.string().optional(),
+    udid: z.string().optional(), bundle_id: z.string().min(1).max(255).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).optional(),
+    all: z.boolean().optional().describe('Restart every running app on udid, else on your claimed Simulators, else on every booted one. Required when neither udid nor bundle_id is given.'),
   }, MUTATE, { longRunning: true }),
   tool('get_proxy_status', 'Read the current proxy, recording, routing, storage, daemon, and Simulator watcher state; safe first step for troubleshooting.'),
   tool('toggle_recording', 'Enable, disable, or toggle flow recording without stopping proxying.', {

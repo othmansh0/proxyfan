@@ -5,11 +5,15 @@ export async function setupSimulatorRouting({
   certPath,
   keyPath,
   applyRouting,
+  // Devices the caller targeted. Only their verification gates routing; other
+  // devices' failures are reported per device. Without targets, all must pass.
+  deviceIds,
   trust = trustCaOnSimulators,
   verify = verifySimulatorCertificate,
 }) {
   if (typeof applyRouting !== 'function') throw new TypeError('applyRouting is required.');
-  const report = await trust(certPath);
+  const targets = deviceIds?.length ? new Set(deviceIds) : null;
+  const report = targets ? await trust(certPath, { device_ids: [...targets] }) : await trust(certPath);
   if (!report.ok) {
     throw Object.assign(new Error('Simulator certificate setup failed; routing was not enabled.'), {
       code: 'SIMULATOR_CA_SETUP_FAILED',
@@ -25,6 +29,7 @@ export async function setupSimulatorRouting({
     });
   }
   const verifications = [];
+  const failures = [];
   for (const simulator of report.trusted) {
     let result;
     try {
@@ -37,16 +42,19 @@ export async function setupSimulatorRouting({
     } catch (error) {
       result = { ok: false, system_tls_verified: false, error: error?.message ?? String(error) };
     }
-    if (!result.ok || !result.system_tls_verified) {
-      throw Object.assign(new Error(`Native TLS trust could not be verified on Simulator ${simulator.udid}; routing was not enabled.`), {
-        code: 'SIMULATOR_TLS_VERIFICATION_FAILED',
-        details: { device_id: simulator.udid, verification: result },
-        recovery: ['Run verify_simulator_certificate for this device and resolve its failure before enabling routing.'],
-      });
-    }
-    verifications.push(result);
+    if (!result.ok || !result.system_tls_verified) failures.push({ device_id: simulator.udid, verification: result });
+    else verifications.push(result);
   }
-  const verified = new Set(report.trusted.map((simulator) => simulator.udid));
+  const blocking = failures.filter((failure) => !targets || targets.has(failure.device_id));
+  if (blocking.length) {
+    throw Object.assign(new Error(`Native TLS trust could not be verified on Simulator ${blocking[0].device_id}; routing was not enabled.`), {
+      code: 'SIMULATOR_TLS_VERIFICATION_FAILED',
+      details: { ...blocking[0], failures },
+      recovery: ['Run verify_simulator_certificate for this device and resolve its failure before enabling routing.'],
+    });
+  }
+  const failed = new Set(failures.map((failure) => failure.device_id));
+  const verified = new Set(report.trusted.map((simulator) => simulator.udid).filter((udid) => !failed.has(udid)));
   const markVerified = (simulator) => verified.has(simulator.udid)
     ? {
       ...simulator,
@@ -60,6 +68,7 @@ export async function setupSimulatorRouting({
     trusted: report.trusted.map(markVerified),
     results: report.results?.map(markVerified),
     verifications,
+    verification_failures: failures,
   };
   const routing = await applyRouting();
   return { trust: trustReport, routing };
