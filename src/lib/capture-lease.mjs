@@ -12,7 +12,7 @@ export const INTERNAL_CAPTURE_CONTROL = Symbol('trusted capture lifecycle');
 // enforcement so paused requests remain resolvable by every client.
 export const LEASE_PROTECTED_TOOLS = new Set([
   'finish_capture_task',
-  'start_proxy', 'start_app_capture', 'stop_proxy', 'set_proxy_routing', 'clear_proxy_routing',
+  'start_proxy', 'start_app_capture', 'stop_app_capture', 'stop_proxy', 'set_proxy_routing', 'clear_proxy_routing',
   'toggle_recording', 'clear_session', 'create_capture_session', 'select_capture_session',
   'update_capture_session', 'import_capture_session', 'purge_capture_session', 'import_har',
   'setup_host_certificate', 'remove_host_certificate', 'rotate_certificate_authority',

@@ -59,7 +59,7 @@ import {
 } from './lib/mcp-contract.mjs';
 
 const STATUS_MUTATION_TOOLS = new Set([
-  'start_app_capture',
+  'start_app_capture', 'stop_app_capture',
   'start_proxy', 'stop_proxy', 'set_proxy_routing', 'clear_proxy_routing',
   'toggle_recording', 'clear_session', 'select_capture_session',
   'create_capture_session', 'update_capture_session', 'purge_capture_session',
@@ -227,6 +227,17 @@ async function runDaemon(args) {
       const result = await ctrl?.stop({ queueTimeoutMs: Math.min(3000, remaining()) });
       if (result?.queue_drained === false) throw new Error('Control queue shutdown budget exhausted');
     });
+    // A queued call (start_app_capture) may have applied a PAC after the first
+    // restore: restore again once the control queue has drained.
+    await step('routing_recheck', 3000, async () => {
+      if (!(await readState())?.routing_active) return;
+      routingRestored = false;
+      const recheckDeadline = performance.now() + Math.min(3000, remaining());
+      await tools[INTERNAL_CAPTURE_CONTROL].stop_proxy({}, {
+        routingOnly: true, timeoutCapMs: () => Math.max(0, recheckDeadline - performance.now()),
+      });
+      routingRestored = true;
+    });
     await step('operator_ui', 1000, () => tools.stop_operator_ui());
     const configuredDrain = Number(readEnvironment('PROXYFAN_DRAIN_MS') ?? 8000);
     const graceMs = Math.max(0, Math.min(Number.isFinite(configuredDrain) && configuredDrain >= 0 ? configuredDrain : 8000, remaining() - 3000));
@@ -235,6 +246,7 @@ async function runDaemon(args) {
     await step('state', 500, async () => {
       if (!routingRestored) return; // Keep routing breadcrumbs for recovery.
       const state = await readState();
+      if (state?.routing_active) return; // Routing was re-applied; keep its recovery record.
       const lease = state?.capture_lease;
       await clearState();
       await patchState({ active_session_id: engine.sessionId,
@@ -646,7 +658,7 @@ async function runSetup() {
   if (!process.stdin.isTTY) throw Object.assign(new Error('Interactive setup needs a terminal. Use the set-up-capture MCP prompt in chat instead.'), { code: 'INTERACTIVE_TERMINAL_REQUIRED' });
   const handshake = await readHandshake();
   if (!handshake || !await probeDaemon(handshake.controlUrl, handshake.token)) {
-    throw new Error('Install or start the shared service first with: proxyfan install --no-routing --no-trust-ca');
+    throw new Error('Install or start the shared service first with: proxyfan install --no-routing --no-trust-ca (using npx? run npx proxyfan init first)');
   }
   const terminal = createInterface({ input: process.stdin, output: process.stdout });
   try {

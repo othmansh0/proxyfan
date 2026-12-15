@@ -26,7 +26,7 @@ test('first-time setup defaults to one app without asking APIs or touching Mac t
   const { calls, options, output } = wizard(['', '', '', '', 'y']);
   await runCaptureSetup(options);
   assert.deepEqual(calls.map((item) => item.tool), [
-    'list_simulator_apps', 'list_simulator_apps', 'get_proxy_status', 'stop_proxy', 'start_app_capture',
+    'list_simulator_apps', 'list_simulator_apps', 'get_proxy_status', 'start_app_capture',
   ]);
   assert.deepEqual(calls.at(-1).args, { udid: 'sim-1', bundle_id: 'com.example.demo', duration_seconds: 3600 });
   assert.match(output(), /Mac Keychain trust is not requested/);
