@@ -7,27 +7,40 @@ import { logLine, errorFields } from './lib/log-line.mjs';
 import os from 'node:os';
 import { createPacHost } from './lib/pac-host.mjs';
 
-export function startGuardian({ tick = createGuardian(), log = logLine,
+export function startGuardian({ tick = createGuardian({ sleepGapMs: 10 * 3000 }), log = logLine,
   interval = setInterval, clear = clearInterval, timeout = setTimeout, clearTimeout: cancelTimeout = clearTimeout,
   exit = process.exit.bind(process), once = process.once.bind(process), now = Date.now,
   loadavg = os.loadavg, stopWaitMs = 10000,
   env = process.env, pacHostOptions = {}, pacHostFactory = createPacHost,
 } = {}) {
   let busy = false, stopping = false, current = Promise.resolve(), stopped;
-  let pacHost;
+  let pacHost, pacRetry = null, pacFailing = false;
+  const startPacHost = async () => {
+    try {
+      await pacHost.start();
+      pacFailing = false;
+      log('guardian', 'PAC host started', { port: pacHost.port });
+    } catch (error) {
+      // Log once per outage; the tick retries until the port frees up.
+      if (!pacFailing) log('guardian', 'PAC host unavailable', errorFields(error));
+      pacFailing = true;
+    }
+  };
   const ready = Promise.resolve().then(async () => {
     if (readEnvironment('PROXYFAN_PAC_HOST', env) !== 'guardian') return;
     try {
       pacHost = pacHostFactory({ ...pacHostOptions, port: Number(readEnvironment('PROXYFAN_PAC_PORT', env) ?? 8081) });
-      await pacHost.start();
-      log('guardian', 'PAC host started', { port: pacHost.port });
     } catch (error) {
       log('guardian', 'PAC host unavailable', errorFields(error));
+      return;
     }
+    await startPacHost();
   });
   log('guardian', 'started', { tick_ms: 3000, stop_wait_ms: stopWaitMs });
   const timer = interval(() => {
-    if (busy || stopping) return;
+    if (stopping) return;
+    if (pacFailing && !pacRetry) pacRetry = startPacHost().finally(() => { pacRetry = null; });
+    if (busy) return;
     busy = true;
     const started = now();
     current = Promise.resolve().then(tick).catch((error) => {
@@ -46,6 +59,7 @@ export function startGuardian({ tick = createGuardian(), log = logLine,
       }, stopWaitMs);
       await current;
       await ready;
+      await pacRetry;
       await pacHost?.stop();
       cancelTimeout(deadline);
       log('guardian', 'stopped');
