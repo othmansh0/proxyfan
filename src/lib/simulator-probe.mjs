@@ -33,11 +33,17 @@ async function buildProbe(preflight, signal) {
   } finally { await fs.unlink(temporary).catch(() => {}); }
 }
 
-export async function verifySimulatorCertificate({ udid, keyPath, certPath, developer_dir, signal } = {}) {
-  const listed = await listSimulators({ scope: 'booted', device_ids: [udid], developer_dir });
+export async function verifySimulatorCertificate({ udid, keyPath, certPath, developer_dir, signal, list = listSimulators } = {}) {
+  const listed = await list({ scope: 'booted', device_ids: [udid], developer_dir });
   if (!listed.preflight.ok) return { ok: false, system_tls_verified: false, preflight: listed.preflight };
-  if (!listed.simulators.some((sim) => sim.udid === udid)) {
+  const device = listed.simulators.find((sim) => sim.udid === udid);
+  if (!device) {
     throw Object.assign(new Error('Boot the specified simulator before verifying its certificate.'), { code: 'SIMULATOR_NOT_BOOTED' });
+  }
+  // The probe is an iOS Simulator binary; other platforms cannot run it.
+  if (device.runtime && !/SimRuntime\.iOS-/.test(device.runtime)) {
+    return { ok: false, system_tls_verified: false, device_id: udid, code: 'SIMULATOR_PLATFORM_UNSUPPORTED', runtime: device.runtime,
+      recovery: 'Native TLS verification supports iOS Simulators only. Choose an iOS Simulator.' };
   }
   const build = compilation.catch(() => {}).then(() => buildProbe(listed.preflight, signal));
   compilation = build.catch(() => {});
