@@ -172,3 +172,27 @@ test('a client that takes over a task by its lease token sees that task\'s earli
   const after = await tools.get_flows({}, B);
   assert.equal(after.flows.length, 0); assert.equal(after.hidden_count, 2);
 });
+
+test('scoped reads look up held task leases without writing the lease file', async t => {
+  const { STATE_DIR } = await import('../src/lib/state.mjs');
+  const engine = new ProxyEngine({ sessionId: 'lease-read-only' });
+  await engine.sessionStore.createSession({ id: engine.sessionId });
+  t.after(() => engine.sessionStore.close());
+  const alive = { 'ro-A': true, 'ro-B': true };
+  const clientRegistry = { list: () => Object.keys(alive).map(client_id => ({ client_id })), isAlive: id => alive[id] === true };
+  const tools = makeTools({ engine, pacServer: new PacServer(), clientRegistry });
+  const task = 'read-only-task';
+  const lease = await tools.acquire_capture_lease({ task_id: task }, { client_id: 'ro-A', task_id: task });
+  alive['ro-A'] = false;
+  await tools.acquire_capture_lease({ task_id: task, capture_lease_id: lease.capture_lease_id }, { client_id: 'ro-B', task_id: task });
+  const file = path.join(STATE_DIR, 'leases.json');
+  const before = { text: await fs.readFile(file, 'utf8'), mtime: (await fs.stat(file)).mtimeMs };
+  await new Promise(resolve => setTimeout(resolve, 20)); // a rewrite would move the mtime
+  const B = { client_id: 'ro-B', task_id: task };
+  await tools.get_flows({}, B);
+  await tools.analyze_capture({}, B);
+  await tools.list_websocket_connections({}, B);
+  await tools.get_flows({ session_id: engine.sessionId }, B);
+  assert.equal(await fs.readFile(file, 'utf8'), before.text);
+  assert.equal((await fs.stat(file)).mtimeMs, before.mtime);
+});

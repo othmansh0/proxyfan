@@ -162,6 +162,20 @@ export class CaptureLease {
 
   summary(context = {}) { return this.mutate(data => this.status(null, context, data)); }
 
+  // Read-only, for scoped evidence reads: the { owner_client, owner_task }
+  // pairs of earlier holders of the unexpired leases this client holds. Waits
+  // for queued mutations, writes nothing and does not run expiry. A missing
+  // file means no leases: load() would write it, and a lease migrated into it
+  // has no earlier holders.
+  async heldTaskGrants(clientId) {
+    await (queues.get(this.file) ?? Promise.resolve());
+    let data;
+    try { data = JSON.parse(await fs.readFile(this.file, 'utf8')); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    return Object.values(data.leases ?? {}).filter(l => l.client_id === clientId && Date.parse(l.expires_at) > this.clock())
+      .flatMap(l => (l.former_client_ids ?? []).map(owner_client => ({ owner_client, owner_task: l.task_id })));
+  }
+
   assert(leaseId, context = {}, resources = [], taskId) {
     return this.mutate(data => {
       const lease = this.find(data, { capture_lease_id: leaseId, task_id: taskId }, context);

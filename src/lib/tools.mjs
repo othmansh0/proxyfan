@@ -171,9 +171,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       && (g.owner_task ?? null) === (flow.owner_task ?? null) && g.device_udid === flow.device_udid));
     // A task taken over by its lease token: the evidence its earlier holders
     // recorded for it is the caller's while the caller holds that lease.
-    const task_grants = mode === 'mine' && client_id !== LEGACY_CLIENT_ID ? await captureLease.mutate(data => Object.values(data.leases)
-      .filter(l => l.client_id === client_id && Date.parse(l.expires_at) > now())
-      .flatMap(l => (l.former_client_ids ?? []).map(owner_client => ({ owner_client, owner_task: l.task_id })))) : [];
+    const task_grants = mode === 'mine' && client_id !== LEGACY_CLIENT_ID ? await captureLease.heldTaskGrants(client_id) : [];
     const taskGranted = flow => task_grants.some(g => g.owner_client === flow.owner_client && g.owner_task === flow.owner_task);
     const domains = [...new Set(rows.flatMap(c => c.domains))];
     const hosts = domains.map(d => new RegExp('^' + d.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.') + '$', 'i'));
