@@ -28,7 +28,13 @@ jobs:
         run: npm install --global npm@11.19.1
       - run: npm ci
       - run: npm audit --omit=dev
-      - run: npm run check -- --test-concurrency=1
+      - name: Syntax check and tests
+        # Every test file runs; daemon files run one at a time after the light ones.
+        run: node --check src/server.mjs && node --check src/client.mjs && node --check src/guardian.mjs && npm test
+        timeout-minutes: 30
+        env:
+          PROXYFAN_TEST_CONCURRENCY: 1
+          PROXYFAN_TEST_STRESS: ${{ matrix.node == 24 && '1' || '' }}
       - if: matrix.node == 24
         run: node --no-experimental-sqlite --test test/session-store.test.mjs
       - if: matrix.node == 24
