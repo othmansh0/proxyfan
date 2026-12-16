@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { assertRealServiceCommandAllowed, assertServiceFileAllowed, atomicWriteFile } from '../src/lib/state.mjs';
 import { installLaunchAgent } from '../src/lib/launchagent.mjs';
+import { activateServiceFiles } from '../src/lib/service-install.mjs';
 
 // On 16 Dec 2026 a work package's first failing test reached the real
 // launchctl, stopped the installed service and deleted its plists. This test
@@ -37,4 +38,15 @@ test('install with the default runner stops at the guard', async (t) => {
     read: async () => null, ready: async () => assert.fail('never ready'),
     publish: async () => assert.fail('never published'), prune: async () => {},
   }), { code: 'REAL_LAUNCHCTL_BLOCKED' });
+});
+
+test('retiring an old plist in the real LaunchAgents folder stops at the guard', async () => {
+  // The file does not exist, so even an unguarded run deletes nothing.
+  const plistPath = path.join(realAgents, `dev.proxyfan.retired-guard-test-${process.pid}.plist`);
+  let published = false;
+  await assert.rejects(activateServiceFiles({
+    services: [], retired: [{ label: 'dev.proxyfan.retired-guard-test', plistPath }], domain: 'gui/0',
+    run: async () => { throw new Error('not loaded'); }, ready: async () => {}, publish: async () => { published = true; },
+  }), { code: 'REAL_LAUNCHAGENT_FILE_BLOCKED' });
+  assert.equal(published, false);
 });
