@@ -67,7 +67,7 @@ Use `get_protocol_capabilities` when a client needs a machine-readable statement
 - Output: 256 KiB max.
 - Memory: 16 MiB max.
 - Stack: 512 KiB max.
-- Execution time: 50 ms max.
+- Execution time: 50 ms of the transform's own CPU time (`timeoutMs`), so a busy Mac does not make a correct transform time out. A 2-second wall-clock limit (`wallTimeoutMs`) stops a transform that stalls the proxy. A `TRANSFORM_TIMEOUT` error reports which limit fired in `details.limit` (`cpu` or `wall`).
 - JSON complexity: 64 levels deep, 100,000 nodes max.
 
 ## Result and data limits
