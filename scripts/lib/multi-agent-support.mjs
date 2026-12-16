@@ -10,6 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { listen, closeServer, request, stopChild, summarize } from './load-support.mjs';
 import { scaled } from './test-timing.mjs';
+import { startDaemonWithRetry } from './test-daemon.mjs';
 const root = path.resolve(import.meta.dirname, '../..');
 
 export async function runMultiAgent(config) {
@@ -43,21 +44,28 @@ export async function runMultiAgent(config) {
   const phase = name => { report.phases.push({ name, elapsed_ms: Date.now() - start }); };
   try {
     await writeFile(env.PROXYFAN_FAKE_NETWORK_STATE, JSON.stringify({ service: 'Fake Primary', services: ['Fake Primary'], url: '', enabled: false, web_proxy: { enabled: false }, secure_web_proxy: { enabled: false } }));
-    const reservations = Array.from({ length: 3 }, () => http.createServer());
     let ports;
-    try { ports = await Promise.all(reservations.map(listen)); } finally { await Promise.all(reservations.map(closeServer)); }
-    assert.ok(ports.every(p => ![8080, 8081, 8082].includes(p)));
-    report.ports = ports;
-    const daemonArgs = ['src/server.mjs', '--daemon', '--no-routing', '--no-trust-ca', '--no-host-trust', '--proxy-port', '' + ports[0], '--pac-port', '' + ports[1], '--control-port', '' + ports[2], '--network-service', 'Fake Primary'];
+    const daemonArgs = () => ['src/server.mjs', '--daemon', '--no-routing', '--no-trust-ca', '--no-host-trust', '--proxy-port', '' + ports[0], '--pac-port', '' + ports[1], '--control-port', '' + ports[2], '--network-service', 'Fake Primary'];
+    const healthy = async () => {
+      const hs = JSON.parse(await readFile(path.join(home, 'handshake.json'), 'utf8'));
+      return (await request({ host: '127.0.0.1', port: ports[2], path: '/health', headers: { authorization: `Bearer ${hs.token}` } })).status === 200;
+    };
+    // Restarts reuse the first daemon's ports.
     const boot = async () => {
-      daemon = spawnOwned(daemonArgs);
+      daemon = spawnOwned(daemonArgs());
       await until(async () => {
         if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error('daemon exited');
-        const hs = JSON.parse(await readFile(path.join(home, 'handshake.json'), 'utf8'));
-        return (await request({ host: '127.0.0.1', port: ports[2], path: '/health', headers: { authorization: `Bearer ${hs.token}` } })).status === 200;
+        return healthy();
       }, scaled(20000));
     };
-    await boot();
+    // The first daemon is restarted on fresh ports if another process takes a reserved one.
+    await startDaemonWithRetry({ spawnDaemon: reserved => {
+      ports = reserved; daemon = spawnOwned(daemonArgs()); daemon.errors = '';
+      daemon.stderr.on('data', b => { daemon.errors = (daemon.errors + b).slice(-20000); });
+      return daemon;
+    }, isReady: () => !cancelled && healthy() });
+    assert.ok(ports.every(p => ![8080, 8081, 8082].includes(p)));
+    report.ports = ports;
     monitoring = true;
     const { createGuardian, healthTimeoutPolicy } = await import('../../src/lib/guardian.mjs');
     const tick = createGuardian({ directory: home, shouldTerminate: details => {

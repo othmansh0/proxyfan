@@ -3,17 +3,18 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { callDaemon } from '../src/lib/control.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { scaled } from '../scripts/lib/test-timing.mjs';
+import { startDaemonWithRetry } from '../scripts/lib/test-daemon.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test('real daemon owns one runtime and recovers after SIGKILL and an extended outage', { timeout: 60_000 }, async (t) => {
+test('real daemon owns one runtime and recovers after SIGKILL and an extended outage', { timeout: scaled(60_000) }, async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'proxy-daemon-lifecycle-'));
   const children = new Set();
   t.after(async () => {
@@ -21,17 +22,11 @@ test('real daemon owns one runtime and recovers after SIGKILL and an extended ou
     await Promise.all([...children].map((child) => child.finished));
     await fs.rm(directory, { recursive: true, force: true });
   });
-  const reservations = [];
-  for (let i = 0; i < 3; i++) {
-    const server = net.createServer();
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    reservations.push(server);
-  }
-  const ports = reservations.map((server) => server.address().port);
-  await Promise.all(reservations.map((server) => new Promise((resolve) => server.close(resolve))));
-  const args = ['src/server.mjs', '--daemon', '--no-routing',
+  let ports;
+  const daemonArgs = () => ['src/server.mjs', '--daemon', '--no-routing',
     '--proxy-port', String(ports[0]), '--pac-port', String(ports[1]), '--control-port', String(ports[2])];
   const start = (environment = {}) => {
+    const args = daemonArgs();
     const child = spawn(process.execPath, args, { cwd: root, env: { ...process.env, PROXYFAN_HOME: directory, ...environment }, stdio: ['ignore', 'pipe', 'pipe'] });
     child.errors = '';
     child.stdout.resume();
@@ -40,22 +35,27 @@ test('real daemon owns one runtime and recovers after SIGKILL and an extended ou
     children.add(child);
     return child;
   };
+  const readyHandshake = async (previousToken) => {
+    const handshake = JSON.parse(await fs.readFile(path.join(directory, 'handshake.json'), 'utf8'));
+    if (handshake.token === previousToken) return null;
+    const status = await callDaemon({ ...handshake, tool: 'get_proxy_status', timeoutMs: scaled(500) });
+    return status.running ? handshake : null;
+  };
+  // Restarts reuse the first daemon's ports, so only they wait without a port retry.
   const ready = async (child, previousToken) => {
-    for (let i = 0; i < 400; i++) {
+    const deadline = Date.now() + scaled(20_000);
+    do {
       if (child.exitCode != null || child.signalCode != null) assert.fail(child.errors);
-      try {
-        const handshake = JSON.parse(await fs.readFile(path.join(directory, 'handshake.json'), 'utf8'));
-        if (handshake.token !== previousToken) {
-          const status = await callDaemon({ ...handshake, tool: 'get_proxy_status', timeoutMs: 500 });
-          if (status.running) return handshake;
-        }
-      } catch { /* startup/recovery in progress */ }
+      try { const handshake = await readyHandshake(previousToken); if (handshake) return handshake; } catch { /* startup/recovery in progress */ }
       await delay(50);
-    }
+    } while (Date.now() < deadline);
     assert.fail(`Daemon readiness deadline exceeded: ${child.errors}`);
   };
-  const first = start();
-  const initial = await ready(first);
+  // A first daemon that loses a reserved port to another process is restarted on fresh ports.
+  const { child: first, ready: initial } = await startDaemonWithRetry({
+    spawnDaemon: (reserved) => { ports = reserved; return start(); },
+    isReady: () => readyHandshake(),
+  });
   const defaultStatus = await callDaemon({ ...initial, tool: 'get_proxy_status' });
   assert.equal(defaultStatus.simulator_watcher, 'stopped');
   assert.equal(defaultStatus.connection_attempt_timeout_ms, 2000);
