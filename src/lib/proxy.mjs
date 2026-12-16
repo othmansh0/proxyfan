@@ -33,6 +33,7 @@ import {
   validateMatcherObject, validateMatchQuery,
 } from './url-match.mjs';
 
+const IPV4_LITERAL_PASSTHROUGH = '(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})';
 const activeSocketSets = new Set();
 const activeConnections = () => [...activeSocketSets].reduce((total, sockets) => total + sockets.size, 0);
 
@@ -288,10 +289,14 @@ export class ProxyEngine {
       ({ keyPath, certPath } = await ensureCA());
     }
     await validateCA(keyPath, certPath);
-    const httpsOptions = { keyPath, certPath };
-    if (Array.isArray(tlsPassthrough) && tlsPassthrough.length > 0) {
-      httpsOptions.tlsPassthrough = tlsPassthrough.map((h) => ({ hostname: h }));
-    }
+    // mockttp cannot issue a leaf with an iPAddress SAN (a no-SNI client gets
+    // CN=localhost), so IPv4-literal CONNECT targets are tunnelled undecrypted
+    // and recorded as passthrough stubs. mockttp tests IPv6 targets unbracketed,
+    // so no pattern can match those.
+    const httpsOptions = { keyPath, certPath, tlsPassthrough: [
+      ...(Array.isArray(tlsPassthrough) ? tlsPassthrough.map((h) => ({ hostname: h })) : []),
+      { hostname: IPV4_LITERAL_PASSTHROUGH },
+    ] };
     // We own bounded, redacted capture storage. Mockttp's default per-rule
     // history otherwise retains every raw request forever (including secrets).
     const opts = { https: httpsOptions, recordTraffic: false, suggestChanges: false };
@@ -377,6 +382,7 @@ export class ProxyEngine {
       await this.#attachCaptureHandlers();
       await this.#attachWebSocketHandlers();
       await this.#attachDiagnosticHandlers();
+      await this.#attachIpLiteralPassthrough();
       await this.#registerDefaultPassThroughs();
     } catch (error) {
       await this.#stop();
@@ -549,6 +555,39 @@ export class ProxyEngine {
         this.#rememberFlow(existing);
         await this.#persistFlow(existing);
       }, res.body?.buffer?.length ?? 0);
+    });
+  }
+
+  // IP-literal CONNECT targets bypass interception (see #start). Keep a stub
+  // flow so the request is visible, with the reason it was not decrypted.
+  async #attachIpLiteralPassthrough() {
+    await this.server.on('tls-passthrough-opened', (event) => {
+      const { hostname, port } = event?.destination ?? {};
+      if (!isIP(hostname ?? '')) return;
+      let attribution;
+      try {
+        const route = this.#routedApp(event);
+        if (route) attribution = route.attribution();
+        else {
+          const socket = this.captureSockets.get(event.remotePort);
+          attribution = this.attributeFlow(hostname, socket ? this.deviceResolver(socket) : null);
+        }
+      } catch {
+        increment('proxy.attribution_degraded');
+        attribution = { owner_client: null, owner_task: null, device_udid: null, attribution: 'unknown' };
+      }
+      const id = event.id ?? crypto.randomUUID();
+      const authority = `${isIP(hostname) === 6 ? `[${hostname}]` : hostname}${port && port !== 443 ? `:${port}` : ''}`;
+      this.#queueCapture(id, async () => {
+        if (!this.recording) return;
+        const flow = { id, timestamp: Date.now(), ...attribution, tls: 'passthrough', reason: 'ip_literal_unsupported',
+          request: { method: 'CONNECT', url: `https://${authority}`, protocol: 'https', http_version: null, hostname, path: null,
+            headers: {}, body_size: 0, matched_rule_id: null, remote_ip: event.remoteIpAddress ?? null,
+            remote_port: event.remotePort ?? null, timing: jsonSafe(event.timingEvents) },
+          response: null };
+        this.#rememberFlow(flow);
+        await this.#persistFlow(flow);
+      });
     });
   }
 

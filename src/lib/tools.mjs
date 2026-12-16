@@ -964,8 +964,11 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (checks.proxy_running && checks.recording && capturedFlows === 0 && tlsFailures.length === 0) {
       findings.push(finding('NO_REQUEST_OBSERVED', 'No request reached the proxy. Check URLSession cache, localhost bypass, VPN, Flutter/custom proxy behavior, or URLSessionWebSocketTask SOCKS routing.', 'warning'));
     }
-    if (args.hostname && (await import('node:net')).isIP(args.hostname.replace(/^\[(.*)\]$/, '$1'))) {
-      findings.push(finding('IP_LITERAL_HOST_NOT_INTERCEPTABLE', `${args.hostname} is an IP address. TLS interception of IP-literal hosts is not supported: the proxy presents a certificate for localhost, so HTTPS to this host fails even when the CA is trusted. CA trust is not the cause; use a hostname, or add the host to tls_passthrough to let it through uninspected.`, 'warning'));
+    const ipFamily = args.hostname ? (await import('node:net')).isIP(args.hostname.replace(/^\[(.*)\]$/, '$1')) : 0;
+    if (ipFamily === 4) {
+      findings.push(finding('IP_LITERAL_HOST_NOT_INTERCEPTABLE', `${args.hostname} is an IP address. TLS interception of IP-literal hosts is not supported, so HTTPS to this host is tunnelled without decryption and recorded as a passthrough flow (reason ip_literal_unsupported) with no request details. CA trust is not the cause; use a hostname to inspect this traffic.`, 'warning', { reason: 'ip_literal_unsupported', tls: 'passthrough' }));
+    } else if (ipFamily === 6) {
+      findings.push(finding('IP_LITERAL_HOST_NOT_INTERCEPTABLE', `${args.hostname} is an IPv6 address. TLS interception of IP-literal hosts is not supported (reason ip_literal_unsupported), and IPv6 literals cannot be tunnelled: the proxy presents a certificate for localhost, so HTTPS to this host fails even when the CA is trusted. CA trust is not the cause; use a hostname.`, 'warning', { reason: 'ip_literal_unsupported', tls: 'intercepted' }));
     }
     if (args.hostname && engine.tlsPassthrough.some((value) => hostnameMatches(value, args.hostname))) {
       findings.push(finding('HOSTNAME_PASSTHROUGH', `${args.hostname} is configured for TLS passthrough.`, 'warning'));
