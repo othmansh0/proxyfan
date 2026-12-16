@@ -10,6 +10,7 @@ import { networksetupBinary } from './test-hooks.mjs';
 import { promises as fs } from 'node:fs';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -169,6 +170,31 @@ export function assertRealNetworkCommandAllowed(env = process.env) {
   }
 }
 
+// Same rule for the user's LaunchAgents: on 16 Dec 2026 a red-first test of
+// uninstall stopped the installed service and deleted its plists.
+export function assertRealServiceCommandAllowed(env = process.env) {
+  if (env.NODE_TEST_CONTEXT && readEnvironment('PROXYFAN_ALLOW_REAL_LAUNCHCTL', env) !== '1') {
+    throw Object.assign(new Error('Refusing to run the real launchctl inside a test run; inject a fake runner.'), {
+      code: 'REAL_LAUNCHCTL_BLOCKED', retryable: false,
+    });
+  }
+}
+
+// Refuses writes and deletes inside the real ~/Library/LaunchAgents during test
+// runs; the account's home from the user database ignores a test's HOME.
+export function assertServiceFileAllowed(filePath, env = process.env) {
+  if (!env.NODE_TEST_CONTEXT || readEnvironment('PROXYFAN_ALLOW_REAL_LAUNCHCTL', env) === '1') return;
+  const file = path.resolve(filePath);
+  for (const home of new Set([os.homedir(), os.userInfo().homedir])) {
+    const directory = path.join(home, 'Library', 'LaunchAgents');
+    if (file === directory || file.startsWith(directory + path.sep)) {
+      throw Object.assign(new Error(`Refusing to change ${file} inside a test run; use a temporary plist directory.`), {
+        code: 'REAL_LAUNCHAGENT_FILE_BLOCKED', retryable: false,
+      });
+    }
+  }
+}
+
 // Targeted reset: clear only the autoproxy on the service we configured.
 export async function targetedAutoProxyOff(service) {
   if (!service) return false;
@@ -183,6 +209,7 @@ export async function atomicWriteJson(filePath, value, mode = 0o600) {
 }
 
 export async function atomicWriteFile(filePath, value, mode = 0o600) {
+  assertServiceFileAllowed(filePath);
   await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const temp = path.join(
     path.dirname(filePath),
