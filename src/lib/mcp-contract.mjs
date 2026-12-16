@@ -82,11 +82,13 @@ const flowDetailSchema = z.looseObject({
   resource_uri: resourceUriSchema.optional(),
 });
 const routingLossReasonSchema = z.enum(['lease_expired', 'daemon_restart', 'external_change', 'guardian_recovery']);
-const routingClaimSchema = z.object({
+// Output-only and open: a claim state or field added later must not turn a
+// committed routing change into an output validation error.
+const routingClaimSchema = z.looseObject({
   claim_id: z.string(), client_id: z.string(), task_id: z.string().nullable(),
   device_udids: z.array(deviceUdidSchema).max(8).optional(),
   domains: z.array(z.string()), expires_at: z.string(),
-  state: z.enum(['active', 'suspended', 'expired']), mine: z.boolean().optional(),
+  state: z.string(), mine: z.boolean().optional(),
 });
 const routingWarningSchema = z.object({
   state: z.enum(['expired', 'suspended']), reason: routingLossReasonSchema,
@@ -94,7 +96,7 @@ const routingWarningSchema = z.object({
 });
 const routingResultSchema = z.looseObject({
   claim: routingClaimSchema.nullable().optional(), routing_union: z.array(z.string()).optional(),
-  routing_status: z.object({ active: z.boolean(), network_service: z.string().nullable(),
+  routing_status: z.looseObject({ active: z.boolean(), network_service: z.string().nullable(),
     union_domains: z.array(z.string()), claims: z.array(routingClaimSchema), last_change: z.unknown().nullable() }).optional(),
   removed_claims: z.array(routingClaimSchema).optional(), removed_other_claims: z.array(routingClaimSchema).optional(),
 });
@@ -148,13 +150,16 @@ const diagnosticsSchema = z.looseObject({
   persistence_health: z.unknown().optional(),
 });
 
+// A committed mutation whose result could not be returned (see registerMcpTools).
+const resultUnavailableSchema = z.object({ completed: z.literal(true), result_unavailable: z.literal(true) });
+
 function toolResultSchema(dataSchema = z.looseObject({})) {
   // Keep top-level legacy aliases pass-through while validating the canonical
   // `data` payload used by current clients.
   return z.looseObject({
     schema_version: z.literal(MCP_CONTRACT_VERSION),
     ok: z.boolean(),
-    data: dataSchema.extend({ routing_warning: routingWarningSchema.optional() }).nullable(),
+    data: z.union([dataSchema.extend({ routing_warning: routingWarningSchema.optional() }), resultUnavailableSchema]).nullable(),
     error: errorSchema.nullable(),
     warnings: z.array(z.string()),
     next_actions: z.array(z.string()),
@@ -204,7 +209,7 @@ const typedToolOutputSchemas = Object.freeze({
   })),
   acquire_capture_lease: toolResultSchema(z.looseObject({
     lease_status: leaseStatusSchema,
-    status: z.enum(['acquired', 'renewed']), capture_lease_id: z.string().uuid(),
+    status: z.enum(['acquired', 'renewed', 'adopted']), capture_lease_id: z.string().uuid(),
     task_id: z.string(), expires_at: z.string(),
   })),
   release_capture_lease: toolResultSchema(z.looseObject({
@@ -451,7 +456,7 @@ function tool(name, description, inputSchema = {}, annotations = READ, options =
   if (scopedReads.has(name) || scopedWrites.has(name)) inputSchema = { ...inputSchema,
     scope: z.enum(['mine', 'all']).optional().describe('Identified clients default to mine; legacy clients default to all. All reads are explicitly available.'),
     ...(scopedWrites.has(name) ? { confirm_shared: z.boolean().optional().describe('Required with scope all for shared deletion or retention.') } : {}) };
-  const readData = typedToolOutputSchemas[name]?.shape.data.unwrap() ?? z.looseObject({});
+  const readData = typedToolOutputSchemas[name]?.shape.data.unwrap().options[0] ?? z.looseObject({});
   const scopedOutput = scopedReads.has(name) ? toolResultSchema(readData.extend({
     scope_applied: z.enum(['mine', 'all']), hidden_count: z.number().int().nonnegative(),
   })) : scopedWrites.has(name) ? toolResultSchema(z.looseObject({
@@ -1043,6 +1048,16 @@ export function successToolResult(name, args, value, meta = requestMeta(name, ar
   return { content: [{ type: 'text', text: successSummary(name, data) }], structuredContent };
 }
 
+// The mutation ran; only its result could not be returned. Never an error, so
+// the agent does not repeat a committed change.
+function resultUnavailableToolResult(name, meta, { legacyAliases = true } = {}) {
+  const data = { completed: true, result_unavailable: true };
+  const warning = `${name} completed, but its result could not be returned. Do not repeat it; read the current state with get_proxy_status.`;
+  return { content: [{ type: 'text', text: warning }], structuredContent: {
+    ...(legacyAliases ? data : {}), schema_version: MCP_CONTRACT_VERSION, ok: true, data, error: null,
+    warnings: [warning], next_actions: ['Call get_proxy_status to read the current state.'], meta } };
+}
+
 function successWarnings(name, data) {
   const warnings = Array.isArray(data?.warnings)
     ? data.warnings.map((warning) => typeof warning === 'string'
@@ -1215,7 +1230,9 @@ export function registerMcpTools(mcp, dispatch, { heartbeatMs = 5000, legacyAlia
       }, heartbeatMs) : null;
       heartbeat?.unref?.();
       try {
-        let value = await dispatch(name, args, { signal: extra.signal, request_id: meta.request_id });
+        let value;
+        try {
+          value = await dispatch(name, args, { signal: extra.signal, request_id: meta.request_id });
         if (value && typeof value === 'object' && ['get_flows', 'filter_flows', 'get_flow_detail'].includes(name)) {
           const key = `${name}:${JSON.stringify(args)}`;
           const fingerprint = crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -1226,15 +1243,31 @@ export function registerMcpTools(mcp, dispatch, { heartbeatMs = 5000, legacyAlia
           if (recentReads.size > 32) recentReads.delete(recentReads.keys().next().value);
           if (count >= 3) value = { ...value, next_actions: ['This read returned unchanged data again. Use wait_for_flow for new traffic, or query_flow_json for specific fields.'] };
         }
+        } catch (error) {
+          await sendLog(mcp, 'warning', {
+            event: 'tool_failed', tool: name, request_id: meta.request_id,
+            code: error?.code ?? 'TOOL_FAILED',
+          }, extra.sessionId);
+          return errorToolResult(name, args, error, meta);
+        }
         if (longRunning) await sendProgress(extra, ++progress, `${name} completed`);
         await sendLog(mcp, 'debug', { event: 'tool_completed', tool: name, request_id: meta.request_id }, extra.sessionId);
-        return successToolResult(name, args, value, meta, { legacyAliases });
-      } catch (error) {
-        await sendLog(mcp, 'warning', {
-          event: 'tool_failed', tool: name, request_id: meta.request_id,
-          code: error?.code ?? 'TOOL_FAILED',
-        }, extra.sessionId);
-        return errorToolResult(name, args, error, meta);
+        // Success stays success: building or validating the result of a
+        // committed mutation must not turn it into an error the agent retries.
+        let result;
+        try { result = successToolResult(name, args, value, meta, { legacyAliases }); }
+        catch (error) {
+          if (annotations.readOnlyHint) return errorToolResult(name, args, error, meta);
+          await sendLog(mcp, 'error', { event: 'result_unavailable', tool: name, request_id: meta.request_id }, extra.sessionId);
+          return resultUnavailableToolResult(name, meta, { legacyAliases });
+        }
+        const checked = annotations.readOnlyHint ? null : outputSchema.safeParse(result.structuredContent);
+        if (checked && !checked.success) {
+          await sendLog(mcp, 'error', { event: 'output_schema_mismatch', tool: name, request_id: meta.request_id,
+            paths: checked.error.issues.slice(0, 8).map(issue => issue.path.join('.')) }, extra.sessionId);
+          return resultUnavailableToolResult(name, meta, { legacyAliases });
+        }
+        return result;
       } finally {
         clearInterval(heartbeat);
       }
