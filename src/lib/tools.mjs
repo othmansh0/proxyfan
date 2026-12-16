@@ -1214,7 +1214,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   async function removeScopedEvidence(args, context, { clear = false } = {}) {
     const sessionId = args.session_id ?? engine.sessionId;
-    const scope = await resolveScope(context, args.scope);
+    let scope = await resolveScope(context, args.scope);
+    // A scoped clear deletes only app-capture flows the caller owns, not joined or shared ones.
+    if (clear && scope.mode === 'mine') scope = ownedAppScope(scope);
     if (scope.mode === 'all') await requireSharedConfirmation(args, context, sessionId);
     await Promise.allSettled([...(engine.flowPersistence?.values() ?? [])]);
     const count = await engine.sessionStore.countScopedFlows({ sessionId, scope });
@@ -1234,6 +1236,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       ...result, removed_count: result.purged, kept_other_clients_count: count.hidden, websocket_connections_cleared };
   }
 
+  const ownedAppScope = scope => ({ ...scope, app_owned_only: true,
+    predicate: item => item.attribution === 'app' ? item.owner_client === scope.client_id : scope.predicate(item) });
   async function clear_session(args = {}, context = {}) {
     return removeScopedEvidence(args, context, { clear: true });
   }
@@ -1266,8 +1270,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   async function update_capture_session(args = {}, context = {}) {
     const sessionId = args.session_id ?? engine.sessionId;
-    const mine = await resolveScope(context, 'mine');
-    const counts = await engine.sessionStore.countScopedFlows({ sessionId, scope: { ...mine, devices: [], domains: [] } });
+    // Only flows the caller owns skip the confirmation; joined and shared app flows do not.
+    const mine = { ...await resolveScope(context, 'mine'), devices: [], domains: [], app_owned_only: true };
+    const counts = await engine.sessionStore.countScopedFlows({ sessionId, scope: mine });
     if (args.retention && counts.hidden > 0) {
       if (args.scope !== 'all') throw Object.assign(new Error('Shared retention requires scope: all and confirm_shared: true.'), { code: 'CONFIRM_SHARED_REQUIRED', details: { removed_count: counts.total, kept_other_clients_count: counts.hidden }, recovery: 'Pass scope: all and confirm_shared: true.' });
       await requireSharedConfirmation(args, context, sessionId);
@@ -1281,7 +1286,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     });
     if (sessionId === engine.sessionId) engine.forgetPurgedFlows(result.retention?.removed_flow_ids ?? []);
     await Promise.all((result.retention?.removed_flow_ids ?? []).map((id) => deleteFlowBodies(id)));
-    return { status: 'updated', ...result, removed_count: result.retention?.removed_flow_ids?.length ?? 0, kept_other_clients_count: args.retention ? (await engine.sessionStore.countScopedFlows({ sessionId, scope: { ...mine, devices: [], domains: [] } })).hidden : counts.hidden };
+    return { status: 'updated', ...result, removed_count: result.retention?.removed_flow_ids?.length ?? 0, kept_other_clients_count: args.retention ? (await engine.sessionStore.countScopedFlows({ sessionId, scope: mine })).hidden : counts.hidden };
   }
 
   async function export_capture_session(args = {}, context = {}) {
@@ -1381,7 +1386,21 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     const deadline = Date.now() + timeoutMs;
     let cursor = args.cursor ?? null;
     let sinceFlowId = args.since_flow_id ?? null;
-    if (!cursor && !sinceFlowId && !args.include_existing) sinceFlowId = engine.flowOrder.at(-1) ?? null;
+    if (!cursor && !sinceFlowId && !args.include_existing) {
+      // "From now": anchor after every flow recorded so far, once its save has
+      // finished, at the end of the session being read (it may not be active).
+      const sessionId = args.session_id ?? engine.sessionId;
+      if (sessionId === engine.sessionId) await Promise.allSettled([...(engine.flowPersistence?.values() ?? [])]);
+      const session = await engine.sessionStore.getSession(sessionId);
+      if (session) cursor = flowCursor(session.id, Math.max(0, session.next_sequence - 1));
+    }
+    // A status filter cannot match a flow whose response has not arrived. Such
+    // flows are fetched without the status filter, rechecked on every poll and
+    // kept ahead of the timed-out cursor, so a late response is not skipped.
+    const statusFiltered = args.status_filter != null || args.status_min != null || args.status_max != null;
+    const filters = statusFiltered ? { ...args, status_filter: undefined, status_min: undefined, status_max: undefined } : args;
+    const awaitingResponse = new Map();
+    const matches = item => matchHost(item, args) && matchUrl(item, args) && matchMethod(item, args) && matchStatus(item, args);
     let lastPage = null;
     do {
       throwIfAborted(context.signal);
@@ -1390,11 +1409,17 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
         cursor,
         since_flow_id: cursor ? undefined : sinceFlowId,
         limit: Math.min(args.limit ?? 100, 1000),
-        filters: args,
+        filters,
       }, scope);
       hidden = page.hidden_count;
-      const flow = page.flows.find((item) =>
-        matchHost(item, args) && matchUrl(item, args) && matchMethod(item, args) && matchStatus(item, args));
+      const rechecked = [];
+      for (const id of awaitingResponse.keys()) {
+        const item = await engine.sessionStore.getFlow({ sessionId: page.session.id, flowId: id });
+        if (!item?.response || !scope.predicate(item)) { if (!item) awaitingResponse.delete(id); continue; }
+        awaitingResponse.delete(id); rechecked.push(item);
+      }
+      if (statusFiltered) for (const item of page.flows) if (!item.response && awaitingResponse.size < 100 && matchHost(item, args) && matchUrl(item, args) && matchMethod(item, args)) awaitingResponse.set(item.id, item.sequence);
+      const flow = rechecked.find(matches) ?? page.flows.find(matches);
       // Resume from the matched flow, or from the last flow examined, so
       // flows recorded between calls (or after a match) are never skipped.
       if (flow) return {
@@ -1414,6 +1439,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       const since = sinceFlowId ? await engine.sessionStore.getFlow({ sessionId: lastPage.session.id, flowId: sinceFlowId }) : null;
       if (since || !sinceFlowId) cursor = flowCursor(lastPage.session.id, since?.sequence ?? 0);
     }
+    if (awaitingResponse.size && lastPage?.session) cursor = flowCursor(lastPage.session.id, Math.min(...awaitingResponse.values()) - 1);
     return { ...scopeMeta(scope, hidden), matched: false, timed_out: true, timeout_ms: timeoutMs, next_cursor: cursor };
   }
 
