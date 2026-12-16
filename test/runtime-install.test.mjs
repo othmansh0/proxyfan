@@ -5,7 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { stageDaemonRuntime, pruneDaemonRuntimes, publishDaemonRuntime } from '../src/lib/runtime-install.mjs';
+import { stageDaemonRuntime, pruneDaemonRuntimes, publishDaemonRuntime, publishNodeLink, nodeLinkPath } from '../src/lib/runtime-install.mjs';
 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'proxy-install-test-'));
@@ -57,4 +57,24 @@ test('runtime pruning retains current and one prior snapshot without deleting fo
   await fs.unlink(path.join(fixturePaths.runtimeRoot, 'current'));
   await fs.mkdir(path.join(fixturePaths.runtimeRoot, 'current'));
   await assert.rejects(publishDaemonRuntime(current.directory), /unmanaged/);
+});
+
+test('the stable Node link is created, re-pointed atomically and never replaces a real file', async (t) => {
+  const { root } = await fixture(t);
+  const stateDir = path.join(root, 'state');
+  const link = nodeLinkPath(stateDir);
+  assert.equal(link, path.join(stateDir, 'bin/node'));
+  assert.equal(await publishNodeLink('/opt/homebrew/bin/node', stateDir), link);
+  assert.equal(await fs.readlink(link), '/opt/homebrew/bin/node');
+  assert.equal((await fs.stat(path.dirname(link))).mode & 0o777, 0o700);
+  await publishNodeLink(process.execPath, stateDir);
+  assert.equal(await fs.readlink(link), process.execPath);
+  assert.deepEqual(await fs.readdir(path.dirname(link)), ['node']);
+  const result = await promisify(execFile)(link, ['-p', 'process.versions.node']);
+  assert.equal(result.stdout.trim(), process.versions.node);
+  await assert.rejects(publishNodeLink('relative/node', stateDir), /absolute/);
+  await fs.unlink(link);
+  await fs.writeFile(link, 'not a link');
+  await assert.rejects(publishNodeLink(process.execPath, stateDir), /unmanaged/);
+  assert.equal(await fs.readFile(link, 'utf8'), 'not a link');
 });
