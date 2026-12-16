@@ -9,6 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { listen, closeServer, request, stopChild, summarize } from './load-support.mjs';
+import { scaled } from './test-timing.mjs';
+import { startDaemonWithRetry } from './test-daemon.mjs';
 const root = path.resolve(import.meta.dirname, '../..');
 
 export async function runMultiAgent(config) {
@@ -16,7 +18,7 @@ export async function runMultiAgent(config) {
   const env = { ...process.env, PROXYFAN_HOME: home, PROXYFAN_ALLOW_FAKE_NETWORKSETUP: '1',
     PROXYFAN_FAKE_NETWORKSETUP: path.join(root, 'test/fixtures/fake-networksetup.mjs'),
     PROXYFAN_FAKE_NETWORK_STATE: path.join(home, 'fake-network.json'), PROXYFAN_FAKE_HOST_TRUST: 'trusted',
-    PROXYFAN_TEST_HEARTBEAT_MS: '1000', PROXYFAN_TEST_MISSED_BEATS: '5', PROXYFAN_TEST_STARTUP_GRACE_MS: '6000', PROXYFAN_PAC_HOST: 'in-process' };
+    PROXYFAN_TEST_HEARTBEAT_MS: '' + scaled(1000), PROXYFAN_TEST_MISSED_BEATS: '5', PROXYFAN_TEST_STARTUP_GRACE_MS: '' + scaled(6000), PROXYFAN_PAC_HOST: 'in-process' };
   Object.assign(process.env, env); // Isolated process, before dynamic src imports.
   const report = { passed: false, phases: [], guardian: [], policy_decisions: [], requests: [], restart_errors: [] };
   const children = [], clients = [], cpu = [];
@@ -28,7 +30,7 @@ export async function runMultiAgent(config) {
     const child = spawn(process.execPath, args, { cwd: root, env, stdio: ['ignore', 'ignore', 'pipe'], ...options });
     children.push(child); child.stderr?.on('data', b => { log = (log + b).slice(-20000); }); return child;
   };
-  const until = async (fn, ms = 15000) => {
+  const until = async (fn, ms = scaled(15000)) => {
     const end = Date.now() + ms; let last;
     do { if (cancelled) throw new Error('Qualification interrupted'); try { const value = await fn(); if (value) return value; } catch (e) { last = e; } await delay(100); } while (Date.now() < end);
     throw new Error('Condition deadline exceeded: ' + (last?.message ?? '') + '\n' + log);
@@ -42,21 +44,28 @@ export async function runMultiAgent(config) {
   const phase = name => { report.phases.push({ name, elapsed_ms: Date.now() - start }); };
   try {
     await writeFile(env.PROXYFAN_FAKE_NETWORK_STATE, JSON.stringify({ service: 'Fake Primary', services: ['Fake Primary'], url: '', enabled: false, web_proxy: { enabled: false }, secure_web_proxy: { enabled: false } }));
-    const reservations = Array.from({ length: 3 }, () => http.createServer());
     let ports;
-    try { ports = await Promise.all(reservations.map(listen)); } finally { await Promise.all(reservations.map(closeServer)); }
-    assert.ok(ports.every(p => ![8080, 8081, 8082].includes(p)));
-    report.ports = ports;
-    const daemonArgs = ['src/server.mjs', '--daemon', '--no-routing', '--no-trust-ca', '--no-host-trust', '--proxy-port', '' + ports[0], '--pac-port', '' + ports[1], '--control-port', '' + ports[2], '--network-service', 'Fake Primary'];
+    const daemonArgs = () => ['src/server.mjs', '--daemon', '--no-routing', '--no-trust-ca', '--no-host-trust', '--proxy-port', '' + ports[0], '--pac-port', '' + ports[1], '--control-port', '' + ports[2], '--network-service', 'Fake Primary'];
+    const healthy = async () => {
+      const hs = JSON.parse(await readFile(path.join(home, 'handshake.json'), 'utf8'));
+      return (await request({ host: '127.0.0.1', port: ports[2], path: '/health', headers: { authorization: `Bearer ${hs.token}` } })).status === 200;
+    };
+    // Restarts reuse the first daemon's ports.
     const boot = async () => {
-      daemon = spawnOwned(daemonArgs);
+      daemon = spawnOwned(daemonArgs());
       await until(async () => {
         if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error('daemon exited');
-        const hs = JSON.parse(await readFile(path.join(home, 'handshake.json'), 'utf8'));
-        return (await request({ host: '127.0.0.1', port: ports[2], path: '/health', headers: { authorization: `Bearer ${hs.token}` } })).status === 200;
-      }, 20000);
+        return healthy();
+      }, scaled(20000));
     };
-    await boot();
+    // The first daemon is restarted on fresh ports if another process takes a reserved one.
+    await startDaemonWithRetry({ spawnDaemon: reserved => {
+      ports = reserved; daemon = spawnOwned(daemonArgs()); daemon.errors = '';
+      daemon.stderr.on('data', b => { daemon.errors = (daemon.errors + b).slice(-20000); });
+      return daemon;
+    }, isReady: () => !cancelled && healthy() });
+    assert.ok(ports.every(p => ![8080, 8081, 8082].includes(p)));
+    report.ports = ports;
     monitoring = true;
     const { createGuardian, healthTimeoutPolicy } = await import('../../src/lib/guardian.mjs');
     const tick = createGuardian({ directory: home, shouldTerminate: details => {
@@ -108,7 +117,7 @@ export async function runMultiAgent(config) {
     for (const [i, host] of [[0, 'a.test'], [1, 'b.test'], [2, 'shared.test']]) await call(i, 'mock_json_response', { url: `http://${host}/hit`, json: { host } });
     const traffic = async host => {
       const before = performance.now();
-      const response = await request({ host: '127.0.0.1', port: ports[0], path: `http://${host}/hit` }, { timeoutMs: 15000 });
+      const response = await request({ host: '127.0.0.1', port: ports[0], path: `http://${host}/hit` }, { timeoutMs: scaled(15000) });
       assert.equal(response.status, 200); assert.equal(JSON.parse(response.body).host, host);
       report.requests.push({ outcome: 'ok', latency_ms: performance.now() - before }); return response;
     };
@@ -145,7 +154,7 @@ export async function runMultiAgent(config) {
     assert.equal((await request({ host: '127.0.0.1', port: ports[0], path: primeUrl })).body, 'prime-ok');
     await call(0, 'remove_rule', { rule_id: 'prime-scope' });
     await call(0, 'create_breakpoint', { url: 'http://a.test/paused', scope: 'mine', direction: 'request' });
-    const paused = request({ host: '127.0.0.1', port: ports[0], path: 'http://a.test/paused' }, { timeoutMs: 15000 });
+    const paused = request({ host: '127.0.0.1', port: ports[0], path: 'http://a.test/paused' }, { timeoutMs: scaled(15000) });
     paused.catch(() => {});
     const pending = await until(async () => (await call(1, 'list_pending_breakpoints')).breakpoints[0]);
     await traffic('b.test');
@@ -160,7 +169,7 @@ export async function runMultiAgent(config) {
     phase('per-client routing clear');
     // Guarantee traffic is in flight before the hard kill using a local delayed upstream.
     await call(1, 'create_map_remote', { from_url: 'http://b.test/slow', to_url: `http://127.0.0.1:${upstreamPort}/slow` });
-    const slow = () => request({ host: '127.0.0.1', port: ports[0], path: 'http://b.test/slow' }, { timeoutMs: 15000 });
+    const slow = () => request({ host: '127.0.0.1', port: ports[0], path: 'http://b.test/slow' }, { timeoutMs: scaled(15000) });
     const entered = new Promise(resolve => { arrived = resolve; });
     const killedRequest = slow().then(r => ({ status: r.status }), e => ({ error: e.code }));
     await entered;
@@ -218,9 +227,9 @@ export async function runMultiAgent(config) {
     for (let i = 0; i < 3; i++) await call(i, 'get_proxy_status');
     // Close exactly stdin: do not stop the daemon or alter another bridge.
     clients[2].transport._process.stdin.end();
-    await until(async () => (await call(0, 'get_proxy_status')).clients.alive === 2, 22000);
-    await until(async () => (await call(0, 'get_proxy_status')).recent_runtime_events.some(e => e.event === 'client_presence_lost'), 22000);
-    await until(async () => !(await call(1, 'get_proxy_status')).routing_claims.some(c => c.client_id === owners[2]), 22000);
+    await until(async () => (await call(0, 'get_proxy_status')).clients.alive === 2, scaled(22000));
+    await until(async () => (await call(0, 'get_proxy_status')).recent_runtime_events.some(e => e.event === 'client_presence_lost'), scaled(22000));
+    await until(async () => !(await call(1, 'get_proxy_status')).routing_claims.some(c => c.client_id === owners[2]), scaled(22000));
     await assertPac(['b.test']);
     const remaining = (await call(1, 'get_proxy_status')).routing_claims;
     assert.equal(remaining.length, 1);

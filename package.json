@@ -50,7 +50,7 @@
     "test:soak": "node scripts/soak-proxy.mjs",
     "analyze:capture": "node scripts/analyze-capture.mjs",
     "benchmark:storage": "node scripts/benchmark-session-store.mjs",
-    "test": "node --test --test-reporter=spec",
+    "test": "node scripts/run-tests.mjs",
     "check": "node --check src/server.mjs && node --check src/client.mjs && node --check src/guardian.mjs && node --test --test-reporter=spec",
     "prepublishOnly": "node scripts/check-package.mjs",
     "release:check": "node scripts/release.mjs validate",
