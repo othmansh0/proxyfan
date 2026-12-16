@@ -7,6 +7,9 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { clientRegistrationPlan, registerClient, validateClientRegistration } from '../src/lib/client-registration.mjs';
 import { initializePackage } from '../src/lib/onboarding.mjs';
+import { STATE_DIR } from '../src/lib/config.mjs';
+
+const preflightOk = async () => ({ ok: true, problems: [], warnings: [], node: { path: '/opt/homebrew/bin/node', version: '22.11.0', manager: null } });
 
 async function fixture(t, client = 'claude') {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'proxy-package-setup-'));
@@ -38,14 +41,14 @@ test('invalid client configuration fails before installing a service', async (t)
   const { plan } = await fixture(t);
   await fs.writeFile(plan.config_path, '{ invalid');
   let installed = false;
-  await assert.rejects(initializePackage({}, { plan: async () => plan, install: async () => { installed = true; } }), /Cannot parse/);
+  await assert.rejects(initializePackage({}, { plan: async () => plan, preflight: preflightOk, install: async () => { installed = true; } }), /Cannot parse/);
   assert.equal(installed, false);
   assert.equal(await fs.readFile(plan.config_path, 'utf8'), '{ invalid');
 });
 
 test('plain init reuses a healthy busy capture; preview changes no files', async (t) => {
   const { home, plan } = await fixture(t);
-  const dependencies = { plan: async () => plan, inspect: async () => ({ version: 'old', status: { routing_active: true } }),
+  const dependencies = { plan: async () => plan, preflight: preflightOk, inspect: async () => ({ version: 'old', status: { routing_active: true } }),
     install: async () => { assert.fail('must not install'); }, checkEntry: async () => {},
     register: async () => ({ status: 'registered' }) };
   const preview = await initializePackage({ dryRun: true }, dependencies);
@@ -60,7 +63,7 @@ test('plain init reuses a healthy busy capture; preview changes no files', async
 test('new install registers only after success and upgrade releases its lease after failure', async (t) => {
   const { plan } = await fixture(t, 'json');
   let registered = false;
-  const deps = { plan: async () => plan, inspect: async () => null,
+  const deps = { plan: async () => plan, inspect: async () => null, preflight: preflightOk, installedArgs: async () => null,
     install: async () => { throw new Error('install failed'); }, register: async () => { registered = true; } };
   await assert.rejects(initializePackage({}, deps), /install failed/);
   assert.equal(registered, false);
@@ -94,7 +97,8 @@ test('custom Claude directory and all JSON clients get stable absolute entries',
 test('upgrade preserves reverse listeners and explicit advanced configurations', async (t) => {
   const { plan } = await fixture(t, 'json');
   const calls = [];
-  const deps = { plan: async () => plan, inspect: async () => ({ version: 'old', status: {} }),
+  const deps = { plan: async () => plan, inspect: async () => ({ version: 'old', status: {} }), preflight: preflightOk,
+    installedArgs: async () => ['--no-trust-ca', '--no-host-trust', '--no-routing'],
     install: async () => assert.fail('must not replace this service'),
     call: async (tool) => {
       calls.push(tool);
@@ -106,6 +110,81 @@ test('upgrade preserves reverse listeners and explicit advanced configurations',
   assert.equal(calls.at(-1), 'release_capture_lease');
   deps.inspect = async () => ({ version: 'old', status: { ca_cert: '/custom/cert.pem' } });
   await assert.rejects(initializePackage({ upgrade: true }, deps), /advanced/);
+});
+
+test('a preflight problem stops init before install or registration; dry run reports it', async (t) => {
+  const { plan } = await fixture(t, 'json');
+  const seen = [];
+  const problem = { code: 'PORT_BUSY', port: 8080, message: 'Port 8080 is used by java (pid 7).', fix: 'npx --yes proxyfan@latest init --proxy-port 18080' };
+  const deps = { plan: async () => plan, inspect: async () => null,
+    preflight: async (options) => { seen.push(options); return { ok: false, problems: [problem, { code: 'SQLITE_DRIVER_UNLOADABLE', message: 'second' }], warnings: [] }; },
+    install: async () => assert.fail('must not install'), register: async () => assert.fail('must not register') };
+  await assert.rejects(initializePackage({ ports: { proxy: 18080 } }, deps), (error) => {
+    assert.equal(error.code, 'PORT_BUSY');
+    assert.match(error.message, /Port 8080 is used by java/);
+    assert.match(error.message, /--proxy-port 18080/);
+    assert.match(error.message, /second/);
+    return true;
+  });
+  assert.deepEqual(seen[0].ports, { proxy: 18080, pac: 8081, control: 8082 });
+  assert.equal(seen[0].existing, null);
+  const preview = await initializePackage({ dryRun: true }, deps);
+  assert.equal(preview.status, 'preview');
+  assert.equal(preview.preflight.ok, false);
+  assert.equal(preview.preflight.problems[0].code, 'PORT_BUSY');
+  assert.equal(preview.state_directory, STATE_DIR);
+});
+
+test('reusing a running service checks Node but not its ports', async (t) => {
+  const { plan } = await fixture(t, 'json');
+  const seen = [];
+  const existing = { version: 'old', status: {} };
+  const result = await initializePackage({}, { plan: async () => plan, inspect: async () => existing,
+    preflight: async (options) => { seen.push(options); return preflightOk(); }, checkEntry: async () => {},
+    register: async () => ({ status: 'manual' }) });
+  assert.equal(result.service.status, 'reused');
+  assert.deepEqual(seen[0].ports, {});
+  assert.equal(seen[0].existing, existing);
+});
+
+test('reuse of a service not installed by init explains the fix instead of a raw ENOENT', async (t) => {
+  const { plan } = await fixture(t, 'json');
+  const deps = { plan: async () => plan, preflight: preflightOk,
+    inspect: async () => ({ version: '0.9.0', status: { runtime: { entry_root: '/Users/me/checkout/' } } }),
+    checkEntry: async (file) => { throw Object.assign(new Error(`ENOENT: no such file or directory, access '${file}'`), { code: 'ENOENT' }); },
+    register: async () => assert.fail('must not register a missing bridge') };
+  await assert.rejects(initializePackage({ client: 'json' }, deps), (error) => {
+    assert.doesNotMatch(error.message, /ENOENT/);
+    assert.match(error.message, /\/Users\/me\/checkout/);
+    assert.match(error.message, /npx --yes proxyfan@latest init --upgrade --client json/);
+    assert.equal(error.code, 'SERVICE_NOT_INSTALLED_BY_INIT');
+    return true;
+  });
+  deps.checkEntry = async () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); };
+  await assert.rejects(initializePackage({ client: 'json' }, deps), { code: 'EACCES' });
+});
+
+test('upgrade refuses installed options init would drop and keeps an init-installed service', async (t) => {
+  const { plan } = await fixture(t, 'json');
+  let installs = 0;
+  const deps = { plan: async () => plan, preflight: preflightOk, inspect: async () => ({ version: 'old', status: {} }),
+    install: async () => { installs++; return { runtime_directory: '/runtime/build-1' }; },
+    register: async () => ({ status: 'manual' }),
+    call: async (tool) => tool === 'acquire_capture_lease' ? { capture_lease_id: 'owned' }
+      : tool === 'list_reverse_proxies' ? { reverse_proxies: [] } : {} };
+  for (const args of [['--no-routing', '--domains', '*.example.com'], ['--no-routing', '--domains-file', '/d.txt'],
+    ['--no-routing', '--network-service', 'Wi-Fi'], ['--no-routing', '--trust-simulators'], ['--no-routing', '--trust-host-ca'],
+    ['--no-routing', '--allow-broad-routing'], ['--no-trust-ca', '--no-host-trust']]) {
+    deps.installedArgs = async () => args;
+    await assert.rejects(initializePackage({ upgrade: true }, deps), /advanced/, args.join(' '));
+  }
+  assert.equal(installs, 0);
+  deps.installedArgs = async () => ['--no-trust-ca', '--no-host-trust', '--no-routing', '--proxy-port', '18080'];
+  const result = await initializePackage({ upgrade: true }, deps);
+  assert.equal(result.service.status, 'upgraded');
+  assert.equal(result.state_directory, STATE_DIR);
+  assert.equal(result.legacy_state_directory, false);
+  assert.equal(installs, 1);
 });
 
 test('real CLI previews setup without creating daemon state and rejects restricted publishing', async (t) => {

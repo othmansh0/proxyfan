@@ -13,12 +13,15 @@ import { STATE_DIR } from './config.mjs';
 import { serviceEnvironment } from './environment.mjs';
 import { readHandshake, atomicWriteFile } from './state.mjs';
 import { probeDaemon } from './control.mjs';
-import { stageDaemonRuntime, pruneDaemonRuntimes, publishDaemonRuntime } from './runtime-install.mjs';
+import { stageDaemonRuntime, pruneDaemonRuntimes, publishDaemonRuntime, publishNodeLink, nodeLinkPath } from './runtime-install.mjs';
+import { readLastStartupFailure } from './runtime-identity.mjs';
 import lockfile from 'proper-lockfile';
 import { activateServiceFiles } from './service-install.mjs';
 
 const execFileP = promisify(execFile);
 const LAUNCHCTL_OPTIONS = { timeout: 30_000, maxBuffer: 1024 * 1024 };
+// bootout waits for the daemon's ExitTimeOut (30 s); give it room to drain.
+export function launchctlOptions(args) { return args[0] === 'bootout' ? { ...LAUNCHCTL_OPTIONS, timeout: 45_000 } : LAUNCHCTL_OPTIONS; }
 
 const LABEL = 'dev.proxyfan.daemon';
 const GUARDIAN_LABEL = 'dev.proxyfan.guardian';
@@ -94,18 +97,22 @@ export async function installLaunchAgent(options, dependencies = {}) {
   finally { await release(); }
 }
 
-async function installLaunchAgentUnlocked({ nodeBin, serverPath, domainsFile, proxyPort, pacPort, controlPort, extraArgs = [], readinessTimeoutMs = 90000 }, {
+async function installLaunchAgentUnlocked({ nodeBin, serverPath, domainsFile, proxyPort, pacPort, controlPort, extraArgs = [], readinessTimeoutMs = 45000 }, {
   plistDir = PLIST_DIR, stage = stageDaemonRuntime, read = readHandshake,
-  run = (args) => execFileP('launchctl', args, LAUNCHCTL_OPTIONS),
-  ready = waitForDaemonReady, publish = publishDaemonRuntime, prune = pruneDaemonRuntimes,
+  run = (args) => execFileP('launchctl', args, launchctlOptions(args)),
+  ready = waitForDaemonReady, publish = publishDaemonRuntime, prune = pruneDaemonRuntimes, link = publishNodeLink,
 } = {}) {
   const plistPath = path.join(plistDir, `${LABEL}.plist`);
   const guardianPlistPath = path.join(plistDir, `${GUARDIAN_LABEL}.plist`);
   await fs.mkdir(plistDir, { recursive: true });
   await fs.mkdir(LOG_DIR, { recursive: true });
   const runtime = await stage({ serverPath });
+  // Plists name STATE_DIR/bin/node, so removing a version-manager Node later
+  // needs only init --upgrade (which re-points the link), not new plists.
+  const nodeTarget = await stableNodePath(nodeBin || process.execPath);
+  const previousNode = await fs.readlink(nodeLinkPath()).catch(() => null);
   const programArgs = [
-    await stableNodePath(nodeBin || process.execPath),
+    await link(nodeTarget),
     runtime.serverPath,
     '--daemon',
   ];
@@ -120,6 +127,7 @@ async function installLaunchAgentUnlocked({ nodeBin, serverPath, domainsFile, pr
   // Files under protected folders may still require macOS user permission.
   environment.PROXYFAN_ALLOWED_PATHS = [runtime.sourceRoot, environment.PROXYFAN_ALLOWED_PATHS].filter(Boolean).join(path.delimiter);
   const previousHandshake = await read();
+  const since = Date.now();
   const guardianArgs = [programArgs[0], path.join(runtime.directory, 'src/guardian.mjs')];
   // The daemon serves interactive Simulator traffic: Background throttles it
   // under build load (see man launchd.plist, ProcessType).
@@ -133,12 +141,15 @@ async function installLaunchAgentUnlocked({ nodeBin, serverPath, domainsFile, pr
     retired: legacyServices(plistDir).filter((service) => existsSync(service.plistPath)),
     domain: `gui/${process.getuid()}`,
     run,
-    ready: () => ready({ previousToken: previousHandshake?.token, timeoutMs: readinessTimeoutMs }),
+    ready: () => ready({ previousToken: previousHandshake?.token, timeoutMs: readinessTimeoutMs, since }),
     publish: () => publish(runtime.directory),
   }); } catch (error) {
     // A failed build must not displace the previous healthy snapshot in
     // retention. Preserve it only when recovery itself needs investigation.
-    if (error.details?.rollback_restored) await fs.rm(runtime.directory, { recursive: true, force: true }).catch(() => {});
+    if (error.details?.rollback_restored) {
+      await fs.rm(runtime.directory, { recursive: true, force: true }).catch(() => {});
+      if (previousNode !== nodeTarget) await (previousNode ? link(previousNode) : fs.rm(nodeLinkPath(), { force: true })).catch(() => {});
+    }
     throw error;
   }
   await prune(runtime.directory).catch((error) => process.stderr.write(`[proxyfan] old runtime cleanup failed: ${error.message}\n`));
@@ -155,16 +166,39 @@ export async function stableNodePath(executable) {
   return path.resolve(executable);
 }
 
-export async function waitForDaemonReady({ previousToken, timeoutMs = 90_000,
-  read = readHandshake, probe = probeDaemon,
+export async function waitForDaemonReady({ previousToken, timeoutMs = 45_000, since = Date.now(),
+  read = readHandshake, probe = probeDaemon, readFailure = readLastStartupFailure,
 } = {}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const handshake = await read();
     if (handshake && handshake.token !== previousToken && await probe(handshake.controlUrl, handshake.token)) return true;
+    // The daemon journals why it exited; launchd would only retry it every 10 s.
+    const failure = await readFailure({ since }).catch(() => null);
+    if (failure) throw Object.assign(new Error(`The service could not start (${failure.phase ?? 'startup'}): ${failure.error_message ?? 'see the daemon log'}`),
+      { code: failure.error_code ?? 'DAEMON_STARTUP_FAILED' });
     await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
   }
   throw Object.assign(new Error(`LaunchAgent was loaded but did not become ready. Check ${path.join(LOG_DIR, 'daemon.err.log')} and run proxyfan status.`), { code: 'DAEMON_STARTUP_TIMEOUT' });
+}
+
+// Options a service was installed with (after node, server path and --daemon),
+// or null when no daemon plist exists. Reads the newest-label plist first.
+export async function readInstalledDaemonArgs({ plistPath } = {}) {
+  const candidates = plistPath ? [plistPath] : [PLIST_PATH, ...legacyServices()
+    .filter((service) => !service.label.endsWith('.guardian')).map((service) => service.plistPath)];
+  for (const file of candidates) {
+    let xml;
+    try { xml = await fs.readFile(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    const array = xml.match(/<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/)?.[1] ?? '';
+    const args = [...array.matchAll(/<string>([\s\S]*?)<\/string>/g)].map(([, value]) => unescapeXml(value));
+    return args.slice(2).filter((arg) => arg !== '--daemon');
+  }
+  return null;
+}
+
+function unescapeXml(s) {
+  return s.replace(/&quot;/g, '"').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
 }
 
 export async function uninstallLaunchAgent() {
