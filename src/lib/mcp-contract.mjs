@@ -229,6 +229,7 @@ const typedToolOutputSchemas = Object.freeze({
   })),
   stop_app_capture: toolResultSchema(z.looseObject({
     status: z.enum(['app_capture_stopped', 'not_active']), proxy_running: z.boolean(), routing: z.looseObject({}),
+    proxy_stopped: z.boolean(), proxy_kept_reason: z.enum(['other_clients_active']).nullable(),
   })),
   get_proxy_status: toolResultSchema(proxyStatusSchema),
   get_flows: toolResultSchema(flowListSchema),

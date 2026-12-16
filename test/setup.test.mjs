@@ -98,10 +98,15 @@ test('the wizard leaves another app\'s capture running when its own start is ref
   assert.ok(!calls.some(item => ['stop_app_capture', 'stop_proxy'].includes(item.tool)));
 });
 
-test('the wizard cleans up its own failed app capture start', async () => {
-  const { calls, options } = wizard(['', '', '', '', 'y'], {
-    start_app_capture: () => { throw Object.assign(new Error('Simulator TLS verification failed.'), { code: 'SIMULATOR_TLS_VERIFICATION_FAILED' }); },
-  });
-  await assert.rejects(runCaptureSetup(options), { code: 'SIMULATOR_TLS_VERIFICATION_FAILED' });
-  assert.equal(calls.at(-1).tool, 'stop_app_capture');
+test('the wizard leaves failed app capture cleanup to start_app_capture', async () => {
+  // start_app_capture cleans up its own failed start; a wizard stop could end
+  // a capture someone else started (for example after a failed reuse).
+  for (const code of ['SIMULATOR_TLS_VERIFICATION_FAILED', 'ROUTING_CONFLICT', 'OTHER_CLIENTS_ACTIVE']) {
+    const { calls, options } = wizard(['', '', '', '', 'y'], {
+      start_app_capture: () => { throw Object.assign(new Error('App capture failed.'), { code }); },
+    });
+    await assert.rejects(runCaptureSetup(options), { code });
+    assert.equal(calls.at(-1).tool, 'start_app_capture', code);
+    assert.ok(!calls.some(item => ['stop_app_capture', 'stop_proxy'].includes(item.tool)), code);
+  }
 });

@@ -10,7 +10,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { makeTools, INTERNAL_ROUTING_CONTROL } from '../src/lib/tools.mjs';
 import { ProxyEngine } from '../src/lib/proxy.mjs';
-import { PacServer } from '../src/lib/pac.mjs';
+import { PacServer, LEASE_CHECK_MS } from '../src/lib/pac.mjs';
 import { clearState, readState, patchState } from '../src/lib/state.mjs';
 import { STATE_DIR } from '../src/lib/config.mjs';
 import { MCP_TOOLS, successToolResult } from '../src/lib/mcp-contract.mjs';
@@ -37,7 +37,7 @@ function fakeNetworksetup() {
 
 const appOps = {
   resolveApplication: async ({ udid, bundle_id }) => {
-    assert.equal(udid, UDID);
+    assert.ok(udid === UDID || udid === undefined); // omitted udid resolves to the booted Simulator
     return { device: { udid: UDID, name: 'Fake iPhone' }, developerDir: '/fake', appPath: '/fake/Selected.app', bundle_id };
   },
   trustDevices: async () => ({ ok: true, trusted: [{ udid: UDID, name: 'Fake iPhone' }], failed: [], results: [] }),
@@ -72,12 +72,17 @@ async function fixture(t, { alive = new Set([owner.client_id, peer.client_id]), 
     await tools[INTERNAL_ROUTING_CONTROL].stop();
     await pac.stop();
   });
-  return { tools, engine, pac, net: network, alive, timers, armed,
+  // Expiry is queued behind the serialized tools; a queued no-op waits for it.
+  const drain = () => tools.stop_sim_watcher({}, owner);
+  return { tools, engine, pac, net: network, alive, timers, armed, drain,
+    // Moves the wall clock without firing anything (the Mac was asleep).
+    jump: ms => { clock += ms; },
     advance: async ms => {
       clock += ms;
       for (const [id, timer] of [...timers].sort((a, b) => a[1].at - b[1].at)) {
         if (timer.at <= clock && timers.has(id)) { timers.delete(id); await timer.fn(); }
       }
+      await drain();
     } };
 }
 
@@ -110,10 +115,13 @@ test('a superseded expiry timer is a no-op; extending the duration re-arms it', 
   const f = await fixture(t);
   await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
   await start(f, { duration_seconds: 60 });
-  const first = f.armed.findLast(timer => timer.ms === 60_000);
-  assert.ok(first, 'expiry armed with the requested duration');
+  const first = f.armed.findLast(timer => timer.ms === LEASE_CHECK_MS);
+  assert.ok(first, 'expiry armed through the sleep-aware lease timer');
   await start(f, { duration_seconds: 600 });
-  await first.fn(); // a stale timer that fires anyway
+  f.jump(60_001);
+  await first.fn(); // a stale timer that fires anyway, past its old deadline
+  await f.drain();
+  f.jump(-60_001);
   assert.ok(f.engine.appRoute, 'stale expiry did not stop the renewed capture');
   await f.advance(60_001);
   assert.ok(f.engine.appRoute, 'the original deadline no longer applies');
@@ -209,7 +217,7 @@ test('force, a dead owner, or the owner itself may end the app capture', async t
 });
 
 // Item 4
-test('the setup wizard attaches app capture to the running proxy and cleans up with stop_app_capture', async () => {
+test('the setup wizard attaches app capture to the running proxy and leaves failed-start cleanup to start_app_capture', async () => {
   const calls = [];
   const answers = ['', '', '', '', 'y'];
   const call = async (tool, args) => {
@@ -221,7 +229,7 @@ test('the setup wizard attaches app capture to the running proxy and cleans up w
     return {};
   };
   await assert.rejects(runCaptureSetup({ ask: async () => answers.shift(), write: () => {}, call }), /launch failed/);
-  assert.deepEqual(calls, ['list_simulator_apps', 'list_simulator_apps', 'get_proxy_status', 'start_app_capture', 'stop_app_capture']);
+  assert.deepEqual(calls, ['list_simulator_apps', 'list_simulator_apps', 'get_proxy_status', 'start_app_capture']);
 });
 
 test('a stopped daemon engine restarts on its configured port for app capture', async t => {
@@ -349,13 +357,15 @@ test('expiry firing while the capture is being renewed waits for the renewal and
   const f = await fixture(t, { run });
   await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
   await start(f, { duration_seconds: 60 });
-  const first = f.armed.findLast(timer => timer.ms === 60_000);
+  const first = f.armed.findLast(timer => timer.ms === LEASE_CHECK_MS);
   gate = Promise.withResolvers();
   let settled = false;
   const renewal = start(f, { duration_seconds: 600 }).finally(() => { settled = true; });
   await new Promise(resolve => setTimeout(resolve, 50)); // renewal is now inside networksetup
   assert.equal(settled, false, 'renewal is blocked inside networksetup');
-  const expiry = first.fn(); // the old deadline fires mid-renewal
+  f.jump(60_001);
+  first.fn(); // the old deadline fires mid-renewal
+  const expiry = f.drain();
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.ok(f.engine.appRoute, 'expiry did not run underneath the renewal');
   gate.resolve(); gate = null;
@@ -364,4 +374,163 @@ test('expiry firing while the capture is being renewed waits for the renewal and
   assert.equal(renewed.status, 'capturing_app');
   assert.ok(f.engine.appRoute, 'the renewed capture is still running');
   assert.equal(network.actual.enabled, true);
+});
+
+// Wave 2 / W1 ---------------------------------------------------------------
+
+test('app capture expiry is enforced after the Mac sleeps past the deadline', async t => {
+  const f = await fixture(t);
+  await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
+  await start(f, { duration_seconds: 3600 });
+  assert.ok(f.armed.length && f.armed.every(timer => timer.ms <= LEASE_CHECK_MS), 'no timer outlasts the lease check cap');
+  f.jump(8 * 3600_000); // lid closed for 8 h: no timer fired meanwhile
+  const pending = [...f.timers.values()];
+  assert.equal(pending.length, 1, 'one expiry timer is pending');
+  f.timers.clear();
+  await pending[0].fn(); // the first late firing after wake
+  await f.drain();
+  assert.equal(f.engine.appRoute, null, 'one firing ends the overdue capture');
+  assert.deepEqual(f.net.actual, { enabled: false, url: '' });
+  assert.ok(f.armed.every(timer => timer.ms <= LEASE_CHECK_MS));
+});
+
+test('expiry stops an engine that start_app_capture started, like stop_app_capture', async t => {
+  const f = await fixture(t);
+  await start(f, { duration_seconds: 60 });
+  assert.equal(f.engine.isRunning(), true);
+  await f.advance(60_001);
+  assert.equal(f.engine.appRoute, null);
+  assert.equal(f.engine.isRunning(), false, 'the proxy app capture started is stopped at expiry');
+  assert.equal((await readState()).capture_scope, null);
+});
+
+test('ending app capture keeps a proxy it started while another live client uses it', async t => {
+  for (const variant of ['participant', 'lease', 'reverse-proxy', 'expiry-participant']) {
+    const f = await fixture(t);
+    await start(f, { duration_seconds: 60 });
+    if (variant.endsWith('participant')) await start(f, {}, peer);
+    if (variant === 'lease') await f.tools.acquire_capture_lease({ task_id: peer.task_id }, peer);
+    if (variant === 'reverse-proxy') await f.tools.create_reverse_proxy({ id: 'peer-backend', target_url: 'http://127.0.0.1:9' }, peer);
+    if (variant === 'expiry-participant') {
+      await f.advance(60_001);
+      assert.equal(f.engine.appRoute, null, variant);
+      assert.equal(f.engine.isRunning(), true, variant);
+    } else {
+      const stopped = await f.tools.stop_app_capture({}, owner);
+      assert.equal(stopped.status, 'app_capture_stopped', variant);
+      assert.equal(stopped.proxy_running, true, variant);
+      assert.equal(stopped.proxy_stopped, false, variant);
+      assert.equal(stopped.proxy_kept_reason, 'other_clients_active', variant);
+      const schema = MCP_TOOLS.find(tool => tool.name === 'stop_app_capture').outputSchema;
+      assert.equal(schema.safeParse(successToolResult('stop_app_capture', {}, stopped).structuredContent).success, true);
+    }
+    if (variant === 'reverse-proxy') assert.equal((await f.tools.list_reverse_proxies({}, peer)).reverse_proxies.length, 1);
+    await f.tools.stop_proxy({ force: true }, owner);
+  }
+});
+
+test('stop_app_capture reports that it stopped the proxy it started', async t => {
+  const f = await fixture(t);
+  await start(f);
+  const stopped = await f.tools.stop_app_capture({}, owner);
+  assert.equal(stopped.proxy_stopped, true);
+  assert.equal(stopped.proxy_kept_reason, null);
+  const schema = MCP_TOOLS.find(tool => tool.name === 'stop_app_capture').outputSchema;
+  assert.equal(schema.safeParse(successToolResult('stop_app_capture', {}, stopped).structuredContent).success, true);
+});
+
+test('finish_capture_task releases the lease and reports app_capture_error when ending the capture fails', async t => {
+  const f = await fixture(t);
+  const lease = await f.tools.acquire_capture_lease({ task_id: owner.task_id }, owner);
+  await start(f);
+  const realStop = f.engine.stop.bind(f.engine);
+  f.engine.stop = async () => { throw Object.assign(new Error('engine stop failed'), { code: 'ENGINE_STOP_FAILED' }); };
+  t.after(() => { f.engine.stop = realStop; });
+  const finished = await f.tools.finish_capture_task({ capture_lease_id: lease.capture_lease_id }, owner);
+  assert.equal(finished.app_capture_stopped, false);
+  assert.deepEqual(finished.app_capture_error, { message: 'engine stop failed', code: 'ENGINE_STOP_FAILED' });
+  assert.equal(finished.lease_released, true);
+  assert.equal((await f.tools.get_proxy_status({}, owner)).capture_lease.active, false, 'the lease is released');
+  f.engine.stop = realStop;
+});
+
+test('a renewal whose routing apply is rolled back ends the capture instead of leaving it unrouted', async t => {
+  let failNext = false;
+  const network = fakeNetworksetup();
+  const run = async (file, args) => {
+    if (failNext && args[0] === '-setautoproxyurl') { failNext = false; throw new Error('networksetup failed'); }
+    return network.run(file, args);
+  };
+  const f = await fixture(t, { run });
+  await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
+  await start(f, { duration_seconds: 60 });
+  failNext = true;
+  await assert.rejects(start(f, { duration_seconds: 600 }), /networksetup failed/);
+  const state = await readState();
+  assert.ok(!(state.routing_active === false && state.capture_scope), 'not left unrouted with a capture scope');
+  assert.equal(f.engine.appRoute, null, 'the capture was ended cleanly');
+  assert.equal(state.capture_scope, null);
+  assert.deepEqual(network.actual, { enabled: false, url: '' });
+  assert.equal(f.engine.isRunning(), true, 'the shared proxy keeps running');
+});
+
+test('a renewal refused before routing changes keeps the old capture and its old deadline', async t => {
+  let webProxyOn = false;
+  const network = fakeNetworksetup();
+  const run = async (file, args) => (webProxyOn && args[0] === '-getwebproxy') ? { stdout: 'Enabled: Yes\n' } : network.run(file, args);
+  const f = await fixture(t, { run });
+  await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
+  await start(f, { duration_seconds: 60 });
+  webProxyOn = true;
+  await assert.rejects(start(f, { duration_seconds: 600 }), { code: 'ROUTING_CONFLICT' });
+  webProxyOn = false;
+  assert.ok(f.engine.appRoute, 'the old capture keeps running');
+  assert.equal((await readState()).routing_active, true);
+  await f.advance(60_001);
+  assert.equal(f.engine.appRoute, null, 'the old deadline still applies');
+});
+
+test('a reconnected owner (new client id, same task) counts as the owner', async t => {
+  const reconnected = { client_id: 'client-owner-2', task_id: owner.task_id };
+  for (const tool of ['stop_app_capture', 'finish_capture_task']) {
+    const f = await fixture(t, { alive: new Set([owner.client_id, peer.client_id, reconnected.client_id]) });
+    await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
+    await start(f);
+    await start(f, {}, peer); // a live participant
+    f.alive.delete(owner.client_id);
+    if (tool === 'stop_app_capture') {
+      assert.equal((await f.tools.stop_app_capture({}, reconnected)).status, 'app_capture_stopped', tool);
+    } else {
+      // A live participant still keeps finish_capture_task from ending it; drop it first.
+      await f.tools.stop_app_capture({ force: true }, owner).catch(() => {});
+      await start(f);
+      f.alive.delete(owner.client_id);
+      const lease = await f.tools.acquire_capture_lease({ task_id: reconnected.task_id }, reconnected);
+      const finished = await f.tools.finish_capture_task({ capture_lease_id: lease.capture_lease_id }, reconnected);
+      assert.equal(finished.app_capture_stopped, true, tool);
+    }
+    assert.equal(f.engine.appRoute, null, tool);
+    await f.tools.stop_proxy({ force: true }, owner);
+  }
+});
+
+test('a legacy client that joined the capture blocks the owner\'s automatic end in finish_capture_task', async t => {
+  const f = await fixture(t);
+  await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
+  const lease = await f.tools.acquire_capture_lease({ task_id: owner.task_id }, owner);
+  await start(f);
+  const joined = await start(f, {}, {}); // a bridge without client identity
+  assert.equal(joined.reused, true);
+  const finished = await f.tools.finish_capture_task({ capture_lease_id: lease.capture_lease_id }, owner);
+  assert.equal(finished.app_capture_stopped, false);
+  assert.ok(f.engine.appRoute, 'the legacy client still uses the capture');
+});
+
+test('an identical retry that omits udid reuses the capture started for the resolved Simulator', async t => {
+  const f = await fixture(t);
+  await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
+  await f.tools.start_app_capture({ bundle_id: 'com.example.app', port: 0, pac_port: 0 }, owner);
+  const again = await f.tools.start_app_capture({ bundle_id: 'com.example.app', port: 0, pac_port: 0 }, owner);
+  assert.equal(again.reused, true);
+  assert.equal(again.scope.device_id, UDID);
 });
