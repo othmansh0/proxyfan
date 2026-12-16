@@ -10,8 +10,8 @@ process.env.PROXYFAN_HOME = await fs.mkdtemp(path.join(os.tmpdir(), 'proxy-bridg
 const { ControlServer } = await import('../src/lib/control.mjs');
 const { CLIENT_ID_HEADER, normalizeClientId } = await import('../src/lib/client-identity.mjs');
 
-for (const entry of [['src/client.mjs'], ['src/server.mjs', '--require-daemon']]) {
-  test(`${entry[0]} forwards stable process identity, a per-call task id and reuses RPC readiness`, async (t) => {
+for (const entry of [['src/client.mjs'], ['src/server.mjs', '--require-daemon'], ['src/server.mjs', '--in-process']]) {
+  test(`${entry.join(" ")} forwards stable process identity, a per-call task id and reuses RPC readiness`, async (t) => {
     const contexts = [], headers = [];
     const tools = Object.fromEntries(['get_started', 'get_proxy_status', 'acquire_capture_lease', 'set_proxy_routing', 'finish_capture_task'].map((name) =>
       [name, async (_args, context) => {

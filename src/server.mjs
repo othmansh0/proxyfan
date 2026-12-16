@@ -94,9 +94,9 @@ async function runStdio({ requireDaemon = false } = {}) {
     if (releaseRuntime) await releaseRuntime();
   }, { stdin: true });
   const dispatch = async (tool, args, context = {}) => {
-    if (['get_started', 'acquire_capture_lease', 'finish_capture_task'].includes(tool) && args?.task_id !== undefined) {
-      client.task_id = normalizeTaskId(args.task_id);
-    }
+    // Task id per call, as in the thin bridge: an explicit task_id labels only
+    // this call; the default task is set by a lease and cleared when it ends.
+    const caller = { ...client, task_id: normalizeTaskId(args?.task_id) ?? client.task_id };
     if (closing) throw new Error('proxyfan is shutting down.');
     // Resolve the handshake for EVERY call: launchd restarts rotate the token
     // and can change the port. Never retry a mutation after an ambiguous error.
@@ -108,8 +108,10 @@ async function runStdio({ requireDaemon = false } = {}) {
       });
       if (handshake) {
         daemonSeen = true;
-        const result = await callDaemon({ ...handshake, client, tool, args, signal: context.signal });
+        const result = await callDaemon({ ...handshake, client: caller, tool, args, signal: context.signal });
         readiness.recordSuccess(handshake);
+        if (tool === 'acquire_capture_lease') client.task_id = normalizeTaskId(result?.task_id) ?? caller.task_id;
+        if (['finish_capture_task', 'release_capture_lease'].includes(tool) && client.task_id === caller.task_id) client.task_id = null;
         return result;
       }
       if (daemonExpected) {
