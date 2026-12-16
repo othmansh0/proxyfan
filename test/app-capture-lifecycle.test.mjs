@@ -2,6 +2,7 @@
 // configured ports, lease status and daemon shutdown ordering. Real tools,
 // gateway and engine; networksetup, Simulator ops and timers are injected
 // fakes. Runs in the per-process temporary state directory node --test provides.
+import { rejectEmptyPacUrl } from './fixtures/networksetup-errors.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -21,6 +22,12 @@ import { gettingStarted, searchHelp, setupWorkflows } from '../src/lib/guidance.
 assert.match(STATE_DIR, /proxyfan-test-home-/);
 const UDID = 'ABCDEF01-2345-6789-ABCD-EF0123456789';
 const owner = { client_id: 'client-owner', task_id: 'task-a' };
+// macOS cannot clear a PAC URL: a restore with no earlier URL switches the
+// flag off and leaves our inactive PAC URL.
+const assertRestoredOff = actual => {
+  assert.equal(actual.enabled, false);
+  assert.match(actual.url, /^http:\/\/127\.0\.0\.1:\d+\/proxy\.pac$/);
+};
 const peer = { client_id: 'client-peer', task_id: 'task-b' };
 
 function fakeNetworksetup() {
@@ -28,7 +35,7 @@ function fakeNetworksetup() {
   const run = async (_file, [command, _service, value]) => {
     if (command === '-getautoproxyurl') return { stdout: `URL: ${actual.url}\nEnabled: ${actual.enabled ? 'Yes' : 'No'}\n` };
     if (command === '-getwebproxy' || command === '-getsecurewebproxy') return { stdout: 'Enabled: No\n' };
-    if (command === '-setautoproxyurl') actual.url = value;
+    if (command === '-setautoproxyurl') { rejectEmptyPacUrl(command, value); actual.url = value; }
     if (command === '-setautoproxystate') actual.enabled = value === 'on';
     return { stdout: '' };
   };
@@ -127,7 +134,7 @@ test('a superseded expiry timer is a no-op; extending the duration re-arms it', 
   assert.ok(f.engine.appRoute, 'the original deadline no longer applies');
   await f.advance(540_000);
   assert.equal(f.engine.appRoute, null, 'the extended deadline ends it');
-  assert.deepEqual(f.net.actual, { enabled: false, url: '' });
+  assertRestoredOff(f.net.actual);
 });
 
 test('stopping app capture clears its expiry so a later capture is not cut short', async t => {
@@ -152,7 +159,7 @@ test('stop_app_capture ends app capture but keeps an attached daemon proxy runni
   assert.equal(f.engine.isRunning(), true);
   assert.equal(f.engine.port, enginePort);
   assert.equal(f.engine.appRoute, null);
-  assert.deepEqual(f.net.actual, { enabled: false, url: '' });
+  assertRestoredOff(f.net.actual);
   const again = await f.tools.stop_app_capture({}, owner);
   assert.equal(again.status, 'not_active');
   assert.equal((await f.tools.set_proxy_routing({ domains: ['peer.test'] }, peer)).status, 'routing_on');
@@ -390,7 +397,7 @@ test('app capture expiry is enforced after the Mac sleeps past the deadline', as
   await pending[0].fn(); // the first late firing after wake
   await f.drain();
   assert.equal(f.engine.appRoute, null, 'one firing ends the overdue capture');
-  assert.deepEqual(f.net.actual, { enabled: false, url: '' });
+  assertRestoredOff(f.net.actual);
   assert.ok(f.armed.every(timer => timer.ms <= LEASE_CHECK_MS));
 });
 
@@ -470,7 +477,7 @@ test('a renewal whose routing apply is rolled back ends the capture instead of l
   assert.ok(!(state.routing_active === false && state.capture_scope), 'not left unrouted with a capture scope');
   assert.equal(f.engine.appRoute, null, 'the capture was ended cleanly');
   assert.equal(state.capture_scope, null);
-  assert.deepEqual(network.actual, { enabled: false, url: '' });
+  assertRestoredOff(network.actual);
   assert.equal(f.engine.isRunning(), true, 'the shared proxy keeps running');
 });
 

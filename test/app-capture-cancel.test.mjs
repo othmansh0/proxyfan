@@ -1,6 +1,7 @@
 // Cancellation of long Simulator tools and the per-caller recent_operations
 // record. Real tools, gateway and engine; networksetup, simctl, Simulator ops
 // and timers are injected fakes. State lives in the per-process temp home.
+import { rejectEmptyPacUrl } from './fixtures/networksetup-errors.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -33,7 +34,7 @@ function fakeNetworksetup() {
     if (command === '-getautoproxyurl') return { stdout: `URL: ${actual.url}\nEnabled: ${actual.enabled ? 'Yes' : 'No'}\n` };
     if (command === '-getwebproxy' || command === '-getsecurewebproxy') return { stdout: 'Enabled: No\n' };
     mutations.push(command);
-    if (command === '-setautoproxyurl') actual.url = value;
+    if (command === '-setautoproxyurl') { rejectEmptyPacUrl(command, value); actual.url = value; }
     if (command === '-setautoproxystate') actual.enabled = value === 'on';
     return { stdout: '' };
   };

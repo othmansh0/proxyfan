@@ -23,8 +23,8 @@ test('auto-proxy state is parsed from real networksetup output', async () => {
   assert.deepEqual(await parse('URL: http://corp.example/proxy.pac\nEnabled: Yes\n'), { enabled: true, url: 'http://corp.example/proxy.pac' });
 });
 
-test('setAutoProxyOff writes the URL first and turns the flag off last', async () => {
+test('setAutoProxyOff only turns the flag off: macOS refuses an empty URL', async () => {
   const calls = [];
   await setAutoProxyOff('Fake', async (_file, args) => { calls.push(args); return { stdout: '' }; });
-  assert.deepEqual(calls, [['-setautoproxyurl', 'Fake', ''], ['-setautoproxystate', 'Fake', 'off']]);
+  assert.deepEqual(calls, [['-setautoproxystate', 'Fake', 'off']]);
 });

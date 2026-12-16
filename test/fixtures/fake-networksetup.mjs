@@ -15,7 +15,8 @@ case '-getwebproxy': case '-getsecurewebproxy': {
   const proxy = (command === '-getwebproxy' ? state.web_proxy : state.secure_web_proxy) ?? {};
   console.log(`Enabled: ${proxy.enabled ? 'Yes' : 'No'}\nServer: ${proxy.server ?? ''}\nPort: ${proxy.port ?? 0}\nAuthenticated Proxy Enabled: 0`); break;
 }
-case '-setautoproxyurl': state.url = value; break;
+// Like real macOS: an empty URL is refused with exit 4 and nothing changes.
+case '-setautoproxyurl': if (!value) { process.stdout.write('** Error: The parameters were not valid.\n'); process.exit(4); } state.url = value; break;
 case '-setautoproxystate': state.enabled = value === 'on'; break;
 default: throw new Error('Unsupported fake command ' + command);
 }

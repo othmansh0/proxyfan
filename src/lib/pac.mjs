@@ -22,8 +22,21 @@ import { selectNetworkService } from './network-service.mjs';
 
 const execFileP = promisify(execFile);
 const NETWORKSETUP = networksetupBinary();
+// execFile reports a failed exit as a numeric `code`: never pass that on as
+// ours. Abort, timeout and ProxyFan-coded errors keep their own code.
+const clip = value => String(value ?? '').trim().slice(0, 1000);
+function commandFailure(error, args, failureCode) {
+  if (error?.name === 'AbortError' || (typeof error?.code === 'string' && /_/.test(error.code) && !error.code.startsWith('ERR_'))) return error;
+  const output = clip(error?.stderr) || clip(error?.stdout);
+  return Object.assign(new Error([String(error?.message ?? error).trim(), output].filter(Boolean).join(': '), { cause: error }), {
+    code: failureCode, retryable: false,
+    recovery: 'Inspect routing with get_proxy_status; the recorded PAC settings are kept for recovery.',
+    details: { command: [NETWORKSETUP, ...args].join(' '), exit_code: error?.code ?? null, stderr: clip(error?.stderr), stdout: clip(error?.stdout) },
+  });
+}
+
 // Sample host load for every command, including rollback commands.
-async function routingCommand(run, args, { loadavg = os.loadavg, cores = os.availableParallelism(), timeoutCapMs = Infinity, signal, deadline } = {}) {
+async function routingCommand(run, args, { loadavg = os.loadavg, cores = os.availableParallelism(), timeoutCapMs = Infinity, signal, deadline, failureCode = 'ROUTING_COMMAND_FAILED' } = {}) {
   signal?.throwIfAborted();
   const load = Number(loadavg()[0]);
   const cap = Math.min(typeof timeoutCapMs === 'function' ? timeoutCapMs() : timeoutCapMs, deadline == null ? Infinity : deadline - performance.now());
@@ -42,7 +55,7 @@ async function routingCommand(run, args, { loadavg = os.loadavg, cores = os.avai
         recovery: 'Inspect routing status and retry when host load subsides.',
       });
     }
-    throw error;
+    throw commandFailure(error, args, failureCode);
   }
 }
 
@@ -213,8 +226,8 @@ export function validateRoutingDomains(domains, { allowBroad = false } = {}) {
 function routingError(code, message) { return Object.assign(new Error(message), { code, retryable: false, recovery: 'Inspect the routing configuration and correct the request before retrying.' }); }
 
 export async function setAutoProxyOn(networkService, pacUrl, run = execFileP, options = {}) {
-  await routingCommand(run, ['-setautoproxyurl', networkService, pacUrl], options);
-  await routingCommand(run, ['-setautoproxystate', networkService, 'on'], options);
+  await routingCommand(run, ['-setautoproxyurl', networkService, pacUrl], { failureCode: 'ROUTING_APPLY_FAILED', ...options });
+  await routingCommand(run, ['-setautoproxystate', networkService, 'on'], { failureCode: 'ROUTING_APPLY_FAILED', ...options });
 }
 
 export async function getAutoProxyState(networkService, run = execFileP, options = {}) {
@@ -230,13 +243,13 @@ export async function getAutoProxyState(networkService, run = execFileP, options
   }
 }
 
-// Same order as clearPacRouting: the flag is switched off by the last command.
+// macOS refuses an empty PAC URL (exit 4, nothing changed), so only the flag
+// is switched off; the URL stays and is inactive.
 export async function setAutoProxyOff(networkService, run = execFileP, options = {}) {
-  await routingCommand(run, ['-setautoproxyurl', networkService, ''], options);
-  await routingCommand(run, ['-setautoproxystate', networkService, 'off'], options);
+  await routingCommand(run, ['-setautoproxystate', networkService, 'off'], { failureCode: 'ROUTING_RESTORE_FAILED', ...options });
 }
 
-// A disabled ProxyFan PAC URL is our own leftover, never someone else's setting.
+// An enabled ProxyFan PAC URL we do not own was left by a crashed run.
 const OWN_PAC_URL = /^http:\/\/127\.0\.0\.1:\d{1,5}\/proxy\.pac$/;
 
 // Compose a full PAC setup: writes the PAC file, starts the PAC server, applies
@@ -252,7 +265,7 @@ async function applyValidatedPacRouting({ domains, networkService, pacPort, prox
   run = execFileP, select = pickActiveNetworkService, loadavg, cores, manageLease = true, signal, deadline, timeoutCapMs, routingMode = 'legacy', expectedAutoProxy, priorAutoProxyOverride,
 }) {
   const rawRun = run;
-  run = (_file, args) => routingCommand(rawRun, args, { loadavg, cores, signal, deadline, timeoutCapMs });
+  run = (_file, args) => routingCommand(rawRun, args, { loadavg, cores, signal, deadline, timeoutCapMs, failureCode: 'ROUTING_APPLY_FAILED' });
   if (!Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 86400) throw routingError('ROUTING_LEASE_INVALID', 'Routing duration must be 1-86400 seconds.');
   const service = await select(networkService);
   let currentState = await readState();
@@ -272,8 +285,10 @@ async function applyValidatedPacRouting({ domains, networkService, pacPort, prox
   if (actualBefore.unreadable) throw routingError('ROUTING_SNAPSHOT_FAILED', 'Cannot read current PAC settings; nothing was changed.');
   if (expectedAutoProxy && (actualBefore.enabled !== expectedAutoProxy.enabled || actualBefore.url !== expectedAutoProxy.url)) throw routingError('ROUTING_CONFLICT', 'System routing changed during re-arm; nothing was changed.');
   const ownedBefore = currentState?.routing_active && currentState.network_service === service && actualBefore.url === currentState.pac_url;
+  // A disabled prior is recorded exactly as found, a ProxyFan URL included, so
+  // a restore writes it back. A crashed run's enabled PAC is never turned back on.
   const priorAutoProxy = priorAutoProxyOverride ?? (ownedBefore ? currentState.prior_auto_proxy
-    : !actualBefore.enabled && OWN_PAC_URL.test(actualBefore.url) ? { enabled: false, url: '' } : actualBefore);
+    : actualBefore.enabled && OWN_PAC_URL.test(actualBefore.url) ? { enabled: false, url: actualBefore.url } : actualBefore);
   if (priorAutoProxy?.unreadable) throw Object.assign(new Error('Cannot snapshot the current PAC configuration; routing was not changed.'), { code: 'ROUTING_SNAPSHOT_FAILED' });
   if (actualBefore.enabled && !ownedBefore && !replaceExisting) throw routingError('ROUTING_CONFLICT', 'Another automatic proxy is enabled. Inspect it first; replacing it requires replace_existing_proxy=true.');
   for (const command of ['-getwebproxy', '-getsecurewebproxy']) {
@@ -320,7 +335,7 @@ async function applyValidatedPacRouting({ domains, networkService, pacPort, prox
     try { await clearPacRouting({ pacServer, run: rawRun, loadavg, cores, deadline: performance.now() + ROLLBACK_BUDGET_MS }); }
     catch (cleanup) {
       pacServer.setBody('function FindProxyForURL() { return "DIRECT"; }');
-      error.details = { rollback_error: cleanup.message, recovery_state_retained: true };
+      error.details = { ...error.details, rollback_error: cleanup.message, recovery_state_retained: true };
     }
     throw error;
   }
@@ -328,7 +343,7 @@ async function applyValidatedPacRouting({ domains, networkService, pacPort, prox
 
 export async function clearPacRouting({ pacServer, networkService, recoverStale = false, run = execFileP, loadavg, cores, timeoutCapMs, signal, deadline, verifyRestore = false } = {}) {
   const rawRun = run;
-  run = (_file, args) => routingCommand(rawRun, args, { loadavg, cores, timeoutCapMs, signal, deadline });
+  run = (_file, args) => routingCommand(rawRun, args, { loadavg, cores, timeoutCapMs, signal, deadline, failureCode: 'ROUTING_RESTORE_FAILED' });
   const persisted = await readState();
   if (!persisted?.routing_active) {
     await pacServer?.stop();
@@ -343,8 +358,8 @@ export async function clearPacRouting({ pacServer, networkService, recoverStale 
   if (current.unreadable) throw Object.assign(new Error('Cannot read current PAC settings; recovery state retained.'), { code: 'ROUTING_READ_FAILED' });
   const prior = persisted.prior_auto_proxy ?? { enabled: false, url: '' };
   const priorUrl = prior.url ?? '';
-  // macOS may keep the URL after `-setautoproxyurl <svc> ''`: with the flag off,
-  // our own PAC URL left behind counts as an empty one.
+  // macOS cannot clear a PAC URL (it refuses an empty one): with no prior URL
+  // and the flag off, our own PAC URL left behind counts as an empty one.
   const leftover = actual => !priorUrl && !prior.enabled && !actual.enabled && actual.url === persisted.pac_url;
   // A restore that sent both commands but died before its state write.
   const completed = persisted.routing_phase === 'restoring' && current.enabled === Boolean(prior.enabled) &&
@@ -359,13 +374,14 @@ export async function clearPacRouting({ pacServer, networkService, recoverStale 
   if (stillOwned || unfinished) {
     if (stillOwned) {
       await patchState({ routing_phase: 'restoring' });
-      await run(NETWORKSETUP, ['-setautoproxyurl', service, priorUrl]);
+      // Never send an empty URL: macOS refuses it. The flag alone is switched off.
+      if (priorUrl) await run(NETWORKSETUP, ['-setautoproxyurl', service, priorUrl]);
     }
     await run(NETWORKSETUP, ['-setautoproxystate', service, prior.enabled ? 'on' : 'off']);
     if (verifyRestore || !priorUrl) {
       const actual = await getAutoProxyState(service, run).catch(error => { if (verifyRestore) throw error; return { unreadable: error.message }; });
-      // URLs are compared only when the prior PAC was on; an off flag is what counts.
-      if (verifyRestore && (actual.unreadable || actual.enabled !== Boolean(prior.enabled) || (prior.enabled && actual.url !== priorUrl))) {
+      // The flag must match the prior, and so must a prior URL; an empty one cannot be cleared.
+      if (verifyRestore && (actual.unreadable || actual.enabled !== Boolean(prior.enabled) || (priorUrl && actual.url !== priorUrl))) {
         throw routingError('ROUTING_RESTORE_FAILED', 'Restored PAC settings could not be verified; recovery state retained.');
       }
       leftoverUrl = !actual.unreadable && leftover(actual);

@@ -1,6 +1,7 @@
 // End-to-end app-only capture through the real tools, gateway and engine,
 // with the Simulator side effects and networksetup replaced by fakes. Runs in
 // the per-process temporary state directory that node --test provides.
+import { rejectEmptyPacUrl } from './fixtures/networksetup-errors.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -18,12 +19,19 @@ const UDID = 'ABCDEF01-2345-6789-ABCD-EF0123456789';
 const owner = { client_id: 'client-owner', task_id: 'task-a' };
 const peer = { client_id: 'client-peer', task_id: 'task-b' };
 
+// macOS cannot clear a PAC URL: a restore with no earlier URL switches the
+// flag off and leaves our inactive PAC URL.
+const assertRestoredOff = actual => {
+  assert.equal(actual.enabled, false);
+  assert.match(actual.url, /^http:\/\/127\.0\.0\.1:\d+\/proxy\.pac$/);
+};
+
 function fakeNetworksetup() {
   const actual = { enabled: false, url: '' };
   const run = async (_file, [command, _service, value]) => {
     if (command === '-getautoproxyurl') return { stdout: `URL: ${actual.url}\nEnabled: ${actual.enabled ? 'Yes' : 'No'}\n` };
     if (command === '-getwebproxy' || command === '-getsecurewebproxy') return { stdout: 'Enabled: No\n' };
-    if (command === '-setautoproxyurl') actual.url = value;
+    if (command === '-setautoproxyurl') { rejectEmptyPacUrl(command, value); actual.url = value; }
     if (command === '-setautoproxystate') actual.enabled = value === 'on';
     return { stdout: '' };
   };
@@ -151,7 +159,7 @@ test('claim expiry, peer clears and presence loss never rewrite or clear the app
   assert.ok(f.engine.appRoute, 'the app capture survived');
 
   await f.tools.stop_proxy({}, owner);
-  assert.deepEqual(f.net.actual, { enabled: false, url: '' });
+  assertRestoredOff(f.net.actual);
   assert.equal(f.engine.appRoute, null);
 });
 
@@ -175,7 +183,7 @@ test('guardian-hosted app routing honours its duration and serves DIRECT afterwa
   // The daemon also restores macOS settings when the lease ends.
   await new Promise(resolve => setTimeout(resolve, 1300));
   assert.equal((await readState()).routing_active, false);
-  assert.deepEqual(net.actual, { enabled: false, url: '' });
+  assertRestoredOff(net.actual);
 });
 
 test('a failed restore never leaves stale app routing aimed at the next proxy', async t => {

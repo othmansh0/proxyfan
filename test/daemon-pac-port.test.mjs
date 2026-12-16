@@ -22,7 +22,7 @@ export async function load(url, context, next) {
     source = source.replace("const NETWORKSETUP =", \`let auto = { enabled: false, url: '' };
 const fakeRun = async (_file, args) => {
   if (args[0] === '-getautoproxyurl') return { stdout: 'URL: ' + auto.url + '\\\\nEnabled: ' + (auto.enabled ? 'Yes' : 'No') + '\\\\n' };
-  if (args[0] === '-setautoproxyurl') auto.url = args[2];
+  if (args[0] === '-setautoproxyurl') { if (!args[2]) throw Object.assign(new Error('Command failed: networksetup -setautoproxyurl'), { code: 4, stdout: '** Error: The parameters were not valid.' }); auto.url = args[2]; }
   if (args[0] === '-setautoproxystate') auto.enabled = args[2] === 'on';
   return { stdout: 'Enabled: No\\\\n' };
 };
