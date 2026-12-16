@@ -5,6 +5,7 @@ import {
   TransformSandboxError,
   executeTransform,
 } from '../src/lib/transform-sandbox.mjs';
+import { scaled } from '../scripts/lib/test-timing.mjs';
 
 function hasCode(code) {
   return (error) => error instanceof TransformSandboxError && error.code === code;
@@ -24,12 +25,45 @@ test('executes a JSON transform with deterministic time/random and isolated glob
   assert.deepEqual(second, { value: 6, time: 0, random: 0.5, leaked: null, set: true });
 });
 
-test('interrupts an infinite loop at the wall-clock deadline', async () => {
+test('interrupts an infinite loop at the CPU deadline', async () => {
   const sandbox = new TransformSandbox({ timeoutMs: 20 });
   const started = Date.now();
-  await assert.rejects(sandbox.execute({ source: '() => { while (true) {} }', input: null }), hasCode('TRANSFORM_TIMEOUT'));
-  assert.ok(Date.now() - started < 2_000);
+  await assert.rejects(sandbox.execute({ source: '() => { while (true) {} }', input: null }),
+    (error) => hasCode('TRANSFORM_TIMEOUT')(error) && error.details?.limit === 'cpu');
+  assert.ok(Date.now() - started < scaled(2_000));
   sandbox.dispose();
+});
+
+// A descheduled process: the wall clock races ahead while no CPU is used.
+function stalledClock() {
+  let wall = 0;
+  return { cpuNowMs: () => 0, wallNowMs: () => (wall += 1_000) };
+}
+const BUSY_SOURCE = '(input) => { let total = 0; for (let index = 0; index < 300000; index += 1) total += index % 7; return { total }; }';
+
+test('a transform that is descheduled is not timed out', async () => {
+  const sandbox = new TransformSandbox({ timeoutMs: 1, wallTimeoutMs: 1_000_000_000, clock: stalledClock() });
+  assert.ok((await sandbox.execute({ source: BUSY_SOURCE, input: null })).total > 0);
+  sandbox.dispose();
+});
+
+test('the wall-clock backstop interrupts a transform that uses no counted CPU', async () => {
+  const sandbox = new TransformSandbox({ wallTimeoutMs: 5_000, clock: stalledClock() });
+  await assert.rejects(sandbox.execute({ source: '() => { while (true) {} }', input: null }),
+    (error) => hasCode('TRANSFORM_TIMEOUT')(error) && error.details?.limit === 'wall');
+  sandbox.dispose();
+});
+
+test('a guest error raised after the wall deadline keeps its own code', async () => {
+  const sandbox = new TransformSandbox({ timeoutMs: 1, wallTimeoutMs: 1_000_000_000, clock: stalledClock() });
+  const source = BUSY_SOURCE.replace('return { total };', 'throw new TypeError("late " + total);');
+  await assert.rejects(sandbox.execute({ source, input: null }),
+    (error) => hasCode('TRANSFORM_EXECUTION_FAILED')(error) && error.details?.guest_error_name === 'TypeError');
+  sandbox.dispose();
+});
+
+test('wallTimeoutMs is validated like the other limits', () => {
+  assert.throws(() => new TransformSandbox({ wallTimeoutMs: 0 }), hasCode('TRANSFORM_INVALID_CONFIGURATION'));
 });
 
 test('enforces source, input, output, and memory bounds with stable errors', async () => {

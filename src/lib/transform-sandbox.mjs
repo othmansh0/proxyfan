@@ -9,7 +9,10 @@ export const DEFAULT_TRANSFORM_LIMITS = Object.freeze({
   maxOutputBytes: 256 * KiB,
   memoryLimitBytes: 16 * MiB,
   maxStackBytes: 512 * KiB,
+  // CPU time the transform may use; wallTimeoutMs bounds the total stall,
+  // since a transform blocks the daemon's event loop while it runs.
   timeoutMs: 50,
+  wallTimeoutMs: 2000,
   maxJsonDepth: 64,
   maxJsonNodes: 100_000,
 });
@@ -19,6 +22,14 @@ const FORBIDDEN_SOURCE = [
   [/(^|[^\w$])export\s+(?:default|const|let|var|function|class|{|\*)/m, 'module exports'],
   [/\b(?:require|process|Buffer|fetch|XMLHttpRequest|WebSocket|Deno|Bun)\b/, 'host APIs'],
 ];
+
+// CPU time of this thread in ms. evalCode runs synchronously on this thread,
+// so the delta is the guest's own CPU time and does not grow while the process
+// is descheduled. The process-wide fallback can over-count, never under-count.
+const cpuNowMs = typeof process.threadCpuUsage === 'function'
+  ? () => { const usage = process.threadCpuUsage(); return (usage.user + usage.system) / 1000; }
+  : () => { const usage = process.cpuUsage(); return (usage.user + usage.system) / 1000; };
+const REAL_CLOCK = Object.freeze({ cpuNowMs, wallNowMs: () => Date.now() });
 
 export class TransformSandboxError extends Error {
   constructor(code, message, details = undefined) {
@@ -37,6 +48,7 @@ export class TransformSandbox {
   constructor(options = {}) {
     this.limits = normalizeLimits(options);
     this.disposed = false;
+    this.clock = { ...REAL_CLOCK, ...options.clock };
     this.quickJsPromise = options.quickJs ? Promise.resolve(options.quickJs) : getQuickJS();
   }
 
@@ -69,19 +81,30 @@ export class TransformSandbox {
 
     const runtime = quickJs.newRuntime();
     let context;
-    const startedAt = Date.now();
-    const deadline = startedAt + this.limits.timeoutMs;
+    const { clock, limits } = this;
+    let interrupted = null; // 'cpu' | 'wall' once the interrupt handler stops the guest
+    let cpuStart = 0;
+    let wallStart = 0;
+    const timing = () => ({ limit: interrupted ?? 'cpu', cpu_ms: Math.round(clock.cpuNowMs() - cpuStart), wall_ms: clock.wallNowMs() - wallStart });
     runtime.setMemoryLimit(this.limits.memoryLimitBytes);
     runtime.setMaxStackSize(this.limits.maxStackBytes);
-    runtime.setInterruptHandler(() => Date.now() >= deadline);
     // Module loading is off by default, and is explicitly removed so a future
     // library default cannot turn source imports into a host callback.
     runtime.removeModuleLoader();
 
     try {
       context = runtime.newContext();
+      const program = buildProgram(source, inputText, this.limits);
+      // Clocks start only now, so host set-up time is not charged to the guest.
+      wallStart = clock.wallNowMs();
+      cpuStart = clock.cpuNowMs();
+      runtime.setInterruptHandler(() => {
+        if (clock.cpuNowMs() - cpuStart >= limits.timeoutMs) interrupted = 'cpu';
+        else if (clock.wallNowMs() - wallStart >= limits.wallTimeoutMs) interrupted = 'wall';
+        return interrupted !== null;
+      });
       const result = context.evalCode(
-        buildProgram(source, inputText, this.limits),
+        program,
         'proxyfan-transform.js',
         { type: 'global', strict: true },
       );
@@ -92,7 +115,7 @@ export class TransformSandbox {
       if (result.error) {
         let guestError;
         try { guestError = context.dump(result.error); } finally { result.error.dispose(); }
-        throw classifyGuestError(guestError, Date.now() >= deadline);
+        throw classifyGuestError(guestError, interrupted !== null, timing);
       }
 
       let outputText;
@@ -111,7 +134,7 @@ export class TransformSandbox {
       catch { throw new TransformSandboxError('TRANSFORM_INVALID_RESULT', 'Transform did not return valid JSON'); }
     } catch (error) {
       if (error instanceof TransformSandboxError) throw error;
-      throw classifyGuestError(error, Date.now() >= deadline);
+      throw classifyGuestError(error, interrupted !== null, timing);
     } finally {
       if (context?.alive) context.dispose();
       if (runtime.alive) runtime.dispose();
@@ -251,11 +274,11 @@ function buildProgram(source, inputText, limits) {
 `;
 }
 
-function classifyGuestError(error, deadlineReached) {
+function classifyGuestError(error, deadlineReached, timing) {
   const name = typeof error?.name === 'string' ? error.name : 'Error';
   const message = typeof error?.message === 'string' ? error.message : String(error ?? 'Unknown transform error');
   if (deadlineReached || /interrupted/i.test(message)) {
-    return new TransformSandboxError('TRANSFORM_TIMEOUT', 'Transform exceeded its execution deadline');
+    return new TransformSandboxError('TRANSFORM_TIMEOUT', 'Transform exceeded its execution deadline', timing());
   }
   if (/out of memory|allocation failed/i.test(message)) {
     return new TransformSandboxError('TRANSFORM_MEMORY_LIMIT', 'Transform exceeded its memory limit');
