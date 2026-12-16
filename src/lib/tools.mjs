@@ -46,7 +46,7 @@ import { DeviceOnboardingPortal } from './device-onboarding.mjs';
 import {
   composeHttpRequest, diffFlows, generateRequestCode, generateSwiftUrlSession, parseCurlCommand,
 } from './request-tools.mjs';
-import { analyzeFlows, evaluateCaptureAssertions } from './analytics.mjs';
+import { analyzeFlows, evaluateCaptureAssertions, isPassthroughFlow as passthroughFlow } from './analytics.mjs';
 import { decodeProtobuf, inspectGraphQLBody, parseGrpcFrames, protocolCapabilities } from './protocols.mjs';
 import { ReverseProxyManager } from './reverse-proxy.mjs';
 import { ruleUrlMatchers, urlPattern } from './url-match.mjs';
@@ -145,7 +145,12 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   }
   async function restartForCaller(args, context) {
     const devices = args.udid ? [args.udid] : await claimedDevices(context);
-    if (!devices.length) return restartApps({ ...args });
+    if (!devices.length) {
+      // restartApps reports one target's skip as a string; every result lists skips as { udid?, reason } entries.
+      const report = await restartApps({ ...args });
+      return { ...report, skipped: Array.isArray(report.skipped) ? report.skipped
+        : report.skipped ? [{ ...(args.udid ? { udid: args.udid } : {}), reason: report.skipped }] : [] };
+    }
     const reports = await Promise.all(devices.map(udid => restartApps({ ...args, udid })));
     return { ok: reports.every(r => r.ok !== false), restarted: reports.flatMap(r => r.restarted ?? []), failed: reports.flatMap(r => r.failed ?? []),
       devices: reports.flatMap(r => r.devices ?? []),
@@ -638,9 +643,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       throw error;
     }
     const restartReport = !trust.trusted?.length
-      ? { restarted: [], skipped: 'certificate was not imported on a booted simulator' }
+      ? { restarted: [], skipped: [{ reason: 'certificate was not imported on a booted simulator' }] }
       : args.bundle_id ? await restartForCaller(args, context)
-        : { restarted: [], skipped: 'No bundle_id was given, so no apps were restarted. Relaunch the app under test, or pass bundle_id.' };
+        : { restarted: [], skipped: [{ reason: 'No bundle_id was given, so no apps were restarted. Relaunch the app under test, or pass bundle_id.' }] };
     const watcher = await start_sim_watcher({ interval: 5000 });
     return { ...started, auto_setup: true, host_certificate: hostCertificate, routing, trust, restart: restartReport, watcher };
   }
@@ -1123,10 +1128,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       code: 'RESTART_TARGET_REQUIRED', retryable: false,
       recovery: ['Pass bundle_id for the app under test, udid for one Simulator, or all: true to restart everything deliberately.'],
     });
-    const result = await restartForCaller(args, context);
-    // The single-report path returns skipped as a string; report one entry per skipped target, as the merged path does.
-    return { ...result, skipped: Array.isArray(result.skipped) ? result.skipped
-      : result.skipped ? [{ ...(args.udid ? { udid: args.udid } : {}), reason: result.skipped }] : [] };
+    return restartForCaller(args, context);
   }
 
   async function presenceLost(client) {
@@ -2369,16 +2371,13 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     const scope = await resolveScope(context, args.scope);
     const counts = await engine.sessionStore.countScopedFlows({ sessionId, scope });
     const flows = await allSessionFlows(sessionId, scope);
-    // Passthrough flows finish without a response: counted apart, not as failures.
-    const passthrough = flows.filter(passthroughFlow).length;
     return {
       ...scopeMeta(scope, counts.hidden), session_id: sessionId,
-      ...analyzeFlows(passthrough ? flows.filter(f => !passthroughFlow(f)) : flows, {
+      ...analyzeFlows(flows, {
         slow_limit: args.slow_limit,
         group_limit: args.group_limit,
         include_successes: args.include_successes,
       }),
-      ...(passthrough ? { passthrough_count: passthrough } : {}),
     };
   }
 
@@ -3228,10 +3227,6 @@ function harTiming(flow) {
   return { send, wait, receive, total };
 }
 
-// Recorded without decryption (IP-literal CONNECT): complete, with no response to wait for.
-function passthroughFlow(flow) {
-  return flow?.tls === 'passthrough' && !flow.response;
-}
 
 function flowDurationMs(flow) {
   const { total } = harTiming(flow);

@@ -10,6 +10,10 @@ export function analyzeFlows(flows, {
   include_successes = true,
 } = {}) {
   if (!Array.isArray(flows)) throw codedError('FLOWS_REQUIRED', 'flows must be an array');
+  // A passthrough flow (HTTPS to an IP-address host, tunnelled without
+  // decryption) is finished without a response: counted apart, not as a failure.
+  const passthroughCount = flows.filter(isPassthroughFlow).length;
+  if (passthroughCount) flows = flows.filter((flow) => !isPassthroughFlow(flow));
   const endpoints = new Map();
   const statusCounts = new Map();
   const failures = [];
@@ -63,6 +67,7 @@ export function analyzeFlows(flows, {
 
   return {
     flow_count: flows.length,
+    ...(passthroughCount ? { passthrough_count: passthroughCount } : {}),
     completed_count: completed,
     failure_count: failures.length,
     error_rate: ratio(failures.length, flows.length),
@@ -159,3 +164,7 @@ function addMinimum(checks, name, actual, expected) {
   checks.push({ assertion: name, passed: actual >= limit, actual, expected: limit });
 }
 function codedError(code, message) { const error = new Error(message); error.code = code; return error; }
+
+export function isPassthroughFlow(flow) {
+  return flow?.tls === 'passthrough' && !flow.response;
+}

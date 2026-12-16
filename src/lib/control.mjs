@@ -273,7 +273,7 @@ export class ControlServer {
       const fn = Object.hasOwn(this.tools, tool) ? this.tools[tool] : null;
       if (typeof fn !== 'function') {
         writeControlError(res, 404, 'UNKNOWN_TOOL', `unknown tool: ${String(tool).slice(0, 128)}`, { details: versions,
-          recovery: ['The daemon is older or newer than this bridge. Run proxyfan status; restart the daemon or the MCP client so both run the same version.'] });
+          recovery: ['The daemon is older or newer than this bridge. Run npx --yes proxyfan@latest status; restart the daemon or the MCP client so both run the same version.'] });
         return;
       }
       const definition = MCP_TOOLS.find((item) => item.name === tool);
@@ -285,7 +285,7 @@ export class ControlServer {
         if (unknown.length && !READ_ONLY_TOOL_NAMES.has(tool)) {
           writeControlError(res, 400, 'INVALID_ARGUMENTS', `This daemon does not know argument(s) ${unknown.join(', ')} for ${tool}.`, {
             details: { unknown_arguments: unknown, issues: [], ...versions },
-            recovery: ['Bridge and daemon may run different versions. Run proxyfan status; restart the daemon or the MCP client so both run the same version, or retry without these arguments.'] });
+            recovery: ['Bridge and daemon may run different versions. Run npx --yes proxyfan@latest status; restart the daemon or the MCP client so both run the same version, or retry without these arguments.'] });
           return;
         }
         if (unknown.length) ignoredWarning = `This daemon (${SERVER_VERSION}) ignored unknown argument(s) ${unknown.join(', ')}; bridge and daemon may run different versions.`;
@@ -293,7 +293,7 @@ export class ControlServer {
         if (!parsed.success) {
           writeControlError(res, 400, 'INVALID_ARGUMENTS', 'Arguments do not satisfy the MCP tool schema.', {
             details: { issues: parsed.error.issues.slice(0, 8).map((issue) => ({ path: issue.path.join('.'), message: issue.message })), ...versions },
-            recovery: ['Fix the listed arguments and retry. If they look correct, bridge and daemon may run different versions: run proxyfan status.'] });
+            recovery: ['Fix the listed arguments and retry. If they look correct, bridge and daemon may run different versions: run npx --yes proxyfan@latest status.'] });
           return;
         }
         args = parsed.data;
@@ -590,7 +590,7 @@ function withSkewWarning(result, daemonVersion) {
   if (typeof daemonVersion !== 'string' || daemonVersion === SERVER_VERSION) return result;
   const pair = `${SERVER_VERSION}\u0000${daemonVersion}`;
   if (warnedVersionPairs.has(pair)) return result;
-  const warned = withWarning(result, `This ProxyFan bridge runs ${SERVER_VERSION} but the daemon runs ${daemonVersion.slice(0, 32)}. Run proxyfan status; restart the daemon or the MCP client so both run the same version.`);
+  const warned = withWarning(result, `This ProxyFan bridge runs ${SERVER_VERSION} but the daemon runs ${daemonVersion.slice(0, 32)}. Run npx --yes proxyfan@latest status; restart the daemon or the MCP client so both run the same version.`);
   if (warned !== result) warnedVersionPairs.add(pair);
   return warned;
 }
