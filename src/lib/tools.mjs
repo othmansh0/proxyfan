@@ -257,7 +257,16 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     routingOptions = { network_service: args.network_service, pac_port: args.pac_port };
     const control = routingController();
     const before = await control.status();
-    const state = await readState();
+    let state = await readState();
+    // A restore that stopped halfway or lost its state write left our PAC URL or
+    // the prior URL: finish it, then claim. Any other URL is an external change.
+    if (state?.routing_active && state.routing_phase === 'restoring') {
+      const actual = await getAutoProxyState(state.network_service, run);
+      if (!actual.unreadable && [state.pac_url, state.prior_auto_proxy?.url ?? ''].includes(actual.url)) {
+        await clearPacRouting({ pacServer, run });
+        state = await readState();
+      }
+    }
     // A pre-claims runtime remains untouched until explicitly cleared.
     if (state?.routing_active && !before.claims.length) throw Object.assign(new Error('Clear legacy routing explicitly before creating claims.'), { code: 'ROUTING_OWNED' });
     if (state?.routing_active) {
@@ -438,6 +447,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       http_version: f.request?.http_version ?? f.response?.http_version ?? null,
       duration_ms: flowDurationMs(f),
       matched_rule_id: f.request?.matched_rule_id ?? null,
+      // A passthrough flow (for example an IP-literal CONNECT) is finished without a response.
+      ...(f.tls ? { tls: f.tls } : {}), ...(f.reason ? { reason: f.reason } : {}),
     };
     if (view === 'compact') for (const key of ['hostname', 'protocol', 'http_version', 'duration_ms']) delete summary[key];
     if (view === 'compact') for (const key of ['upstream_error', 'matched_rule_id']) if (summary[key] == null) delete summary[key];
@@ -862,7 +873,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     });
   }
 
-  async function setup_xcode_preview_certificate(args = {}) {
+  async function setup_xcode_preview_certificate(args = {}, context = {}) {
     // Same guard as setup_simulator_certificate: never boot every preview device.
     if (args.boot_shutdown && !args.device_ids?.length) throw Object.assign(new Error('boot_shutdown=true requires explicit device_ids.'), {
       code: 'DEVICE_IDS_REQUIRED', retryable: false, recovery: ['Pass the UDIDs to boot in device_ids, or omit boot_shutdown.'],
@@ -876,6 +887,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       boot_shutdown: args.boot_shutdown ?? false,
       restart_apps: restartAppsDefault(args),
       bundle_id: args.bundle_id,
+      signal: context.signal,
     });
   }
 
@@ -938,7 +950,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   async function diagnose_ios_capture(args = {}) {
     const [certificate, state] = await Promise.all([get_certificate_status(args), readState()]);
-    const actualPac = state?.network_service ? await getAutoProxyState(state.network_service) : null;
+    const actualPac = state?.network_service ? await getAutoProxyState(state.network_service, run) : null;
     const gateway = appGateway?.status() ?? null;
     // During app capture only the selected app's flows on its Simulator count.
     const capturedFlows = appScope?.mode === 'app'
@@ -964,6 +976,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (!checks.proxy_running) findings.push(finding('PROXY_NOT_RUNNING', 'Start capture before diagnosing an iOS client.', 'error'));
     if (!checks.recording) findings.push(finding('RECORDING_PAUSED', 'Proxying is active but flows are not being recorded.', 'warning'));
     if (!checks.routing_active) findings.push(finding('ROUTING_INACTIVE', 'Automatic PAC routing is not active. Confirm the Simulator/device proxy configuration.', 'warning'));
+    if (!checks.routing_active && state?.pac_url && actualPac && !actualPac.unreadable && !actualPac.enabled && actualPac.url === state.pac_url) {
+      findings.push(finding('PAC_URL_LEFTOVER', 'macOS keeps the last PAC URL after it is switched off. It is inactive; nothing to fix.', 'info'));
+    }
     if (checks.host_ca_required && !checks.host_ca_trusted) findings.push(finding('HOST_CA_UNTRUSTED', 'The proxy CA is not trusted in the current macOS login keychain.', 'warning'));
     if (checks.app_capture_coverage_degraded) findings.push(finding('APP_ATTRIBUTION_DEGRADED',
       'Some socket owners could not be verified and passed through without capture. Inspect attribution reasons; zero persistence drops does not establish complete app coverage.', 'warning', gateway.attribution));
@@ -1232,8 +1247,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   async function removeScopedEvidence(args, context, { clear = false } = {}) {
     const sessionId = args.session_id ?? engine.sessionId;
     let scope = await resolveScope(context, args.scope);
-    // A scoped clear deletes only app-capture flows the caller owns, not joined or shared ones.
-    if (clear && scope.mode === 'mine') scope = ownedAppScope(scope);
+    // A scoped clear or purge deletes only app-capture flows the caller owns, not joined or shared ones.
+    if (scope.mode === 'mine') scope = ownedAppScope(scope);
     if (scope.mode === 'all') await requireSharedConfirmation(args, context, sessionId);
     await Promise.allSettled([...(engine.flowPersistence?.values() ?? [])]);
     const count = await engine.sessionStore.countScopedFlows({ sessionId, scope });
@@ -1435,7 +1450,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
         if (!item?.response || !scope.predicate(item)) { if (!item) awaitingResponse.delete(id); continue; }
         awaitingResponse.delete(id); rechecked.push(item);
       }
-      if (statusFiltered) for (const item of page.flows) if (!item.response && awaitingResponse.size < 100 && matchHost(item, args) && matchUrl(item, args) && matchMethod(item, args)) awaitingResponse.set(item.id, item.sequence);
+      if (statusFiltered) for (const item of page.flows) if (!item.response && !passthroughFlow(item) && awaitingResponse.size < 100 && matchHost(item, args) && matchUrl(item, args) && matchMethod(item, args)) awaitingResponse.set(item.id, item.sequence);
       const flow = rechecked.find(matches) ?? page.flows.find(matches);
       // Resume from the matched flow, or from the last flow examined, so
       // flows recorded between calls (or after a match) are never skipped.
@@ -2298,13 +2313,16 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     const scope = await resolveScope(context, args.scope);
     const counts = await engine.sessionStore.countScopedFlows({ sessionId, scope });
     const flows = await allSessionFlows(sessionId, scope);
+    // Passthrough flows finish without a response: counted apart, not as failures.
+    const passthrough = flows.filter(passthroughFlow).length;
     return {
       ...scopeMeta(scope, counts.hidden), session_id: sessionId,
-      ...analyzeFlows(flows, {
+      ...analyzeFlows(passthrough ? flows.filter(f => !passthroughFlow(f)) : flows, {
         slow_limit: args.slow_limit,
         group_limit: args.group_limit,
         include_successes: args.include_successes,
       }),
+      ...(passthrough ? { passthrough_count: passthrough } : {}),
     };
   }
 
@@ -3148,6 +3166,11 @@ function harTiming(flow) {
   const total = valid(start, responseEnd) ? Math.max(0, responseEnd - start)
     : [send, wait, receive].every((value) => value >= 0) ? send + wait + receive : 0;
   return { send, wait, receive, total };
+}
+
+// Recorded without decryption (IP-literal CONNECT): complete, with no response to wait for.
+function passthroughFlow(flow) {
+  return flow?.tls === 'passthrough' && !flow.response;
 }
 
 function flowDurationMs(flow) {
