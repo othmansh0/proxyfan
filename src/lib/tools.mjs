@@ -1816,19 +1816,19 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return { status: 'registered', rule };
   }
 
-  async function list_pending_breakpoints(args = {}) {
+  async function list_pending_breakpoints(args = {}, context = {}) {
     const includeSensitive = requireSensitiveAccess(args.include_sensitive ?? false);
-    return {
-      breakpoints: engine.breakpoints.listPending({
-        ruleId: args.rule_id,
-        direction: args.direction,
-        includeSensitive,
-      }),
-      status: engine.breakpoints.getStatus(),
-    };
+    const { scope, visible, view } = await breakpointScope(context, args.scope);
+    const all = engine.breakpoints.listPending({
+      ruleId: args.rule_id,
+      direction: args.direction,
+      includeSensitive,
+    });
+    const breakpoints = all.filter(visible).map(view);
+    return { breakpoints, status: engine.breakpoints.getStatus(), ...scopeMeta(scope, all.length - breakpoints.length) };
   }
 
-  async function get_pending_breakpoint(args = {}) {
+  async function get_pending_breakpoint(args = {}, context = {}) {
     const includeSensitive = requireSensitiveAccess(args.include_sensitive ?? false);
     const breakpoint = engine.breakpoints.getPending(args.breakpoint_id, { includeSensitive });
     if (!breakpoint) {
@@ -1837,7 +1837,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       error.recovery = ['Call list_pending_breakpoints to get an active breakpoint ID.'];
       throw error;
     }
-    return { breakpoint };
+    // Lookup by ID never hides another agent's pause: any agent may resolve it.
+    return { breakpoint: (await breakpointScope(context, 'all')).view(breakpoint) };
   }
 
   async function resolve_breakpoint(args = {}) {
@@ -1857,20 +1858,30 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return { status: 'cancelled', outcome };
   }
 
-  async function get_breakpoint_history(args = {}) {
-    return {
-      history: engine.breakpoints.getHistory({
-        limit: args.limit,
-        ruleId: args.rule_id,
-        direction: args.direction,
-        outcome: args.outcome,
-      }),
-    };
+  async function get_breakpoint_history(args = {}, context = {}) {
+    const filters = { ruleId: args.rule_id, direction: args.direction, outcome: args.outcome };
+    // Validate limit, then read the full filtered list so limit applies after scoping.
+    if (args.limit !== undefined) engine.breakpoints.getHistory({ ...filters, limit: args.limit });
+    const { scope, visible, view } = await breakpointScope(context, args.scope);
+    const all = engine.breakpoints.getHistory({ ...filters, limit: engine.breakpoints.maxHistory });
+    const history = all.filter(visible);
+    const limit = args.limit ?? 100;
+    // status is global, as in list_pending_breakpoints (and required by the output schema).
+    return { history: (limit === 0 ? [] : history.slice(-limit)).map(view), status: engine.breakpoints.getStatus(),
+      ...scopeMeta(scope, all.length - history.length) };
   }
 
   function publicRule(rule, context) {
     const mine = !!rule.owner && owned(rule.owner, context);
     return { ...rule, owner: mine ? rule.owner : rule.owner ? { mine: false } : null, mine };
+  }
+
+  // Breakpoint reads follow the flow-read default scope. Unowned (legacy or
+  // wizard) pauses are shared; a peer's client id is replaced by mine: false.
+  async function breakpointScope(context, requested) {
+    const scope = await resolveScope(context, requested);
+    const visible = entry => scope.mode === 'all' || !entry.owner || owned(entry.owner, context);
+    return { scope, visible, view: entry => publicRule(entry, context) };
   }
 
   async function assertRuleOwner(rule, args, context) {

@@ -127,7 +127,8 @@ const proxyStatusSchema = z.looseObject({
   }).optional(),
 });
 const breakpointOwnerSchema = z.object({ client_id: z.string(), task_id: z.string().nullable() });
-const breakpointRecordSchema = z.looseObject({ owner: breakpointOwnerSchema.nullable().optional(), scope: z.enum(['mine', 'all']).optional() });
+const breakpointRecordSchema = z.looseObject({ owner: z.union([breakpointOwnerSchema, z.object({ mine: z.literal(false) })]).nullable().optional(),
+  scope: z.enum(['mine', 'all']).optional(), mine: z.boolean().optional() });
 const breakpointStatusSchema = z.looseObject({ skipped_out_of_scope: z.number().int().nonnegative() });
 const ruleOwnerSchema = z.union([breakpointOwnerSchema, z.object({ mine: z.literal(false) })]);
 const ruleSchema = z.looseObject({
@@ -770,11 +771,12 @@ export const MCP_TOOLS = Object.freeze([
     match_json_body_including: matchJsonBodySchema.optional(),
     match_body_regex: z.string().optional(),
   }, MUTATE),
-  tool('list_pending_breakpoints', 'List currently paused headless breakpoints. Sensitive previews are redacted unless server policy grants sensitive access.', {
+  tool('list_pending_breakpoints', 'List currently paused headless breakpoints. Shows your paused requests by default; hidden_count counts other agents\' and status stays global. Any agent may resolve any breakpoint. Sensitive previews are redacted unless server policy grants sensitive access.', {
     rule_id: z.string().optional(), direction: z.enum(['request', 'response']).optional(),
+    scope: z.enum(['mine', 'all']).optional().describe('Defaults to mine for current clients and all for legacy bridges.'),
     include_sensitive: z.boolean().optional().describe('Include paused request/response previews only when the server grants sensitive access.'),
   }),
-  tool('get_pending_breakpoint', 'Return one paused headless breakpoint; sensitive previews are redacted unless server policy grants access.', {
+  tool('get_pending_breakpoint', 'Return one paused headless breakpoint by ID, including another agent\'s (mine: false); sensitive previews are redacted unless server policy grants access.', {
     breakpoint_id: z.string().min(1),
     include_sensitive: z.boolean().optional().describe('Include paused request/response previews only when the server grants sensitive access.'),
   }),
@@ -788,8 +790,9 @@ export const MCP_TOOLS = Object.freeze([
     breakpoint_id: z.string().min(1), reason: z.string().max(1024).optional(),
     action: z.enum(['continue', 'abort', 'close', 'reset']).optional(),
   }, MUTATE),
-  tool('get_breakpoint_history', 'Return bounded, redacted breakpoint resolution and timeout history.', {
+  tool('get_breakpoint_history', 'Return bounded, redacted breakpoint resolution and timeout history. Shows your breakpoints by default; hidden_count counts other agents\'. limit applies after scoping.', {
     limit: z.number().int().min(0).max(500).optional(), rule_id: z.string().optional(),
+    scope: z.enum(['mine', 'all']).optional().describe('Defaults to mine for current clients and all for legacy bridges.'),
     direction: z.enum(['request', 'response']).optional(),
     outcome: z.enum(['resolved', 'timed_out', 'cancelled', 'closed', 'capacity_exceeded', 'manager_closed', 'skipped_out_of_scope']).optional(),
   }),
