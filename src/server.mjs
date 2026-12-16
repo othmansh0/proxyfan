@@ -44,7 +44,10 @@ import { startEventLoopMetrics } from './lib/event-loop-metrics.mjs';
 import { ControlServer, callDaemon, probeDaemon, DEFAULT_CONTROL_PORT, SERIAL_TOOL_NAMES } from './lib/control.mjs';
 import { doctorSweep, PROXY_PORT_DEFAULT, PAC_PORT_DEFAULT } from './lib/doctor.mjs';
 import { validateCustomCaPaths } from './lib/ca-paths.mjs';
-import { installLaunchAgent, uninstallLaunchAgent, launchAgentStatus } from './lib/launchagent.mjs';
+import { installLaunchAgent, launchAgentStatus } from './lib/launchagent.mjs';
+import { installPreflight } from './lib/install-preflight.mjs';
+import { runUninstall as uninstallService } from './lib/uninstall.mjs';
+import { installHealth } from './lib/install-health.mjs';
 import { applyPacRouting, clearPacRouting, validateRoutingDomains } from './lib/pac.mjs';
 import { trustCaOnSimulators } from './lib/sim.mjs';
 import { setupSimulatorRouting } from './lib/simulator-routing.mjs';
@@ -462,6 +465,9 @@ function parseArgs(argv) {
     else if (a === '--client') args.client = value(++i, a);
     else if (a === '--upgrade') args.upgrade = true;
     else if (a === '--dry-run') args.dryRun = true;
+    else if (a === '--force') args.force = true;
+    else if (a === '--keep-clients') args.keepClients = true;
+    else if (a === '--purge-runtime') args.purgeRuntime = true;
     else if (['init', 'install', 'uninstall', 'doctor', 'status', 'setup'].includes(a) && !args._.length) args._.push(a);
     else throw new Error(`Unknown argument: ${a}. Use --help for supported commands.`);
   }
@@ -490,8 +496,9 @@ async function loadDomainsConfig(args) {
 
 function validateCliArgs(args) {
   if ((args.client || args.upgrade || args.dryRun) && args._[0] !== 'init') throw new Error('--client, --upgrade and --dry-run require init.');
-  if (args._[0] === 'init' && (Object.keys(args).some((key) => !['_', 'skipHostTrust', 'skipTrust', 'client', 'upgrade', 'dryRun', 'help'].includes(key))
-    || !args.skipHostTrust || !args.skipTrust)) throw new Error('init only accepts --client, --upgrade and --dry-run. Use install for advanced daemon options.');
+  if (args._[0] === 'init' && (Object.keys(args).some((key) => !['_', 'skipHostTrust', 'skipTrust', 'client', 'upgrade', 'dryRun', 'help', 'proxyPort', 'pacPort', 'controlPort'].includes(key))
+    || !args.skipHostTrust || !args.skipTrust)) throw new Error('init only accepts --client, --upgrade, --dry-run, --proxy-port, --pac-port and --control-port. Use install for advanced daemon options.');
+  if ((args.force || args.keepClients || args.purgeRuntime) && args._[0] !== 'uninstall') throw new Error('--force, --keep-clients and --purge-runtime require uninstall.');
   if (args.daemon && args._.length) throw new Error('--daemon cannot be combined with a subcommand.');
   if (args.requireDaemon && (args.daemon || args._.length)) throw new Error('--require-daemon is only supported by the stdio MCP client.');
   if (args.inProcess && (args.requireDaemon || args.daemon || args._.length)) throw new Error('--in-process is a standalone single-client development mode.');
@@ -538,6 +545,7 @@ INIT OPTIONS
   --client <name>          claude (default), codex, cursor, claude-desktop or json
   --dry-run                Print the plan without changing service/client files
   --upgrade                Replace an idle service; plain init reuses healthy capture
+  --proxy-port <n>         Use another proxy port when ${PROXY_PORT_DEFAULT} is taken (also --pac-port, --control-port)
 
 DAEMON OPTIONS
   --proxy-port <n>          Proxy port (default ${PROXY_PORT_DEFAULT})
@@ -563,6 +571,9 @@ DAEMON OPTIONS
 
 UNINSTALL OPTIONS
   --keep-ca                 Keep the proxyfan CA in the user login keychain
+  --keep-clients            Keep the client entries init added (removed by default)
+  --purge-runtime           Also delete the installed runtime copies (never captures or the CA)
+  --force                   Uninstall even while a capture is running
 
 State lives in ${STATE_DIR}.
 `);
@@ -579,10 +590,19 @@ async function runDoctor() {
   process.stdout.write(JSON.stringify({ ...sweep, state_was_stale: stale, network_reset: networkReset }, null, 2) + '\n');
 }
 
-async function runInstall(args, { quiet = false, stat = fs.stat } = {}) {
+async function runInstall(args, { quiet = false, stat = fs.stat, preflight = true } = {}) {
   // Fail before generating/trusting a CA, staging a runtime or activating jobs.
   try {
     await validateCustomCaPaths({ keyPath: args.caKeyPath, certPath: args.caCertPath, stat });
+    if (preflight) {
+      // A running daemon owns its ports already; reinstalling over it checks Node only.
+      const handshake = await readHandshake();
+      const running = handshake ? await probeDaemon(handshake.controlUrl, handshake.token) : false;
+      const checks = await installPreflight({ ports: running ? {} : definedPorts(args) });
+      if (!checks.ok) throw Object.assign(new Error(checks.problems.map((problem) => [problem.message, problem.fix].filter(Boolean).join(' ')).join('\n')),
+        { code: checks.problems[0].code, details: { problems: checks.problems } });
+      for (const warning of checks.warnings ?? []) process.stderr.write(`Warning: ${warning.message}${warning.fix ? ` ${warning.fix}` : ''}\n`);
+    }
   } catch (error) {
     process.stderr.write(JSON.stringify({ code: error.code, message: error.message,
       details: error.details, recovery: error.recovery }) + '\n');
@@ -632,10 +652,15 @@ async function runInstall(args, { quiet = false, stat = fs.stat } = {}) {
   return result;
 }
 
+// Ports given on the command line, without undefined keys that would hide defaults.
+function definedPorts(args) {
+  return Object.fromEntries([['proxy', args.proxyPort], ['pac', args.pacPort], ['control', args.controlPort]].filter(([, port]) => port != null));
+}
+
 async function runUninstall(args) {
-  const out = await uninstallLaunchAgent();
-  const hostCertificate = args.keepCa ? { removed: false, reason: '--keep-ca' } : await removeHostCertificate(CA_CERT);
-  process.stdout.write(JSON.stringify({ ...out, host_certificate: hostCertificate }, null, 2) + '\n');
+  const out = await uninstallService({ force: args.force === true, keepClients: args.keepClients === true,
+    keepCa: args.keepCa === true, purgeRuntime: args.purgeRuntime === true });
+  process.stdout.write(JSON.stringify(out, null, 2) + '\n');
 }
 
 async function runStatus() {
@@ -645,13 +670,18 @@ async function runStatus() {
   const handshake = await readHandshake();
   let daemonAlive = false;
   if (handshake) daemonAlive = await probeDaemon(handshake.controlUrl, handshake.token);
+  const health = await installHealth();
   process.stdout.write(JSON.stringify({
     launch_agent: la,
     state,
     pid_file: pid,
     handshake_present: !!handshake,
     daemon_alive: daemonAlive,
+    health,
   }, null, 2) + '\n');
+  const failed = health.checks.filter((check) => !check.ok);
+  process.stderr.write(failed.length ? `ProxyFan needs attention: ${failed.map((check) => check.id).join(', ')}. See "health" above for fixes.\n` : 'ProxyFan is healthy.\n');
+  if (!health.ok) process.exitCode = 1;
 }
 
 async function runSetup() {
@@ -673,20 +703,28 @@ async function main() {
   if (args.help) { printHelp(); return; }
   const cmd = args._[0];
   if (cmd === 'init') {
-    const result = await initializePackage({ client: args.client, upgrade: args.upgrade, dryRun: args.dryRun }, {
+    const ports = definedPorts(args);
+    const result = await initializePackage({ client: args.client, upgrade: args.upgrade, dryRun: args.dryRun, ports }, {
       install: async (previous) => runInstall({ skipRouting: true, skipTrust: true, skipHostTrust: true,
         ...(previous ? { proxyPort: previous.port, captureBodyMode: previous.capture_storage_policy,
           tlsPassthrough: previous.tls_passthrough, enableSocks: previous.socks_enabled,
           controlPort: Number(new URL((await readHandshake()).controlUrl).port) } : {}),
-      }, { quiet: true }),
+        // Ports named on the command line win over the previous service's.
+        ...(args.proxyPort != null ? { proxyPort: args.proxyPort } : {}),
+        ...(args.pacPort != null ? { pacPort: args.pacPort } : {}),
+        ...(args.controlPort != null ? { controlPort: args.controlPort } : {}),
+      }, { quiet: true, preflight: false }),
     });
     if (args.dryRun || result.client?.status === 'manual') process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     else {
       process.stdout.write(`ProxyFan ${result.service.version} ready. Service ${result.service.status}.\n`);
       process.stdout.write(`${args.client ?? 'claude'}: ${result.client.status} (${result.client.config_path})\n`);
       if (result.client.backup_path) process.stdout.write(`Previous client configuration: ${result.client.backup_path}\n`);
+      process.stdout.write(`State: ${result.state_directory}${result.legacy_state_directory ? ' (kept from an earlier install)' : ''}\n`);
+      for (const warning of result.preflight_warnings ?? []) process.stdout.write(`Warning: ${warning.message}${warning.fix ? ` ${warning.fix}` : ''}\n`);
       if (result.update_available) process.stdout.write(`${result.update_available}\n`);
       process.stdout.write(`${result.next_action}\n`);
+      process.stdout.write('Check: npx --yes proxyfan@latest status\nRemove: npx --yes proxyfan@latest uninstall\n');
     }
     return;
   }

@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SERVER_VERSION, STATE_DIR } from './config.mjs';
+import { assertRealServiceCommandAllowed } from './state.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileP = promisify(execFile);
@@ -62,7 +63,7 @@ export async function readLastStartupFailure({ since = 0, stateDir = STATE_DIR }
 }
 
 // Never interrogate launchd for an unsupervised process (including test runs).
-export async function readLaunchdLastExit({ run = execFileP } = {}) {
+export async function readLaunchdLastExit({ run = (...args) => { assertRealServiceCommandAllowed(); return execFileP(...args); } } = {}) {
   try {
     const { stdout } = await run('/bin/launchctl', ['list', 'dev.proxyfan.daemon'], { timeout: 2000 });
     const match = stdout.match(/"LastExitStatus"\s*=\s*(-?\d+)/);
