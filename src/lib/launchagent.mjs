@@ -183,7 +183,7 @@ export async function waitForDaemonReady({ previousToken, timeoutMs = 45_000, si
       { code: failure.error_code ?? 'DAEMON_STARTUP_FAILED' });
     await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, deadline - Date.now()))));
   }
-  throw Object.assign(new Error(`LaunchAgent was loaded but did not become ready. Check ${path.join(LOG_DIR, 'daemon.err.log')} and run proxyfan status.`), { code: 'DAEMON_STARTUP_TIMEOUT' });
+  throw Object.assign(new Error(`LaunchAgent was loaded but did not become ready. Check ${path.join(LOG_DIR, 'daemon.err.log')} and run npx --yes proxyfan@latest status.`), { code: 'DAEMON_STARTUP_TIMEOUT' });
 }
 
 // Options a service was installed with (after node, server path and --daemon),

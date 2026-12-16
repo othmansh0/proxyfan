@@ -123,7 +123,7 @@ export class PacServer {
         // doesn't silently configure macOS to point at someone else's PAC.
         const existing = await fetchExistingPac(port);
         const reason = existing
-          ? `PAC port :${port} is held by another process. Their PAC ${existing.matches ? 'matches' : 'does NOT match'} ours. Stop the other daemon (try \`proxyfan doctor\`) or pass a different pac_port.`
+          ? `PAC port :${port} is held by another process. Their PAC ${existing.matches ? 'matches' : 'does NOT match'} ours. Stop the other daemon (try \`npx --yes proxyfan@latest doctor\`) or pass a different pac_port.`
           : `PAC port :${port} is busy but not serving PAC content. Free the port and retry.`;
         const err = new Error(reason);
         err.code = 'PAC_PORT_BUSY';

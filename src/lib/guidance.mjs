@@ -53,7 +53,7 @@ export function gettingStarted(args = {}, status = null, { daemonReachable = fal
     next_actions: ['The daemon health endpoint responds but status is temporarily unavailable. Retry get_proxy_status; do not reset networking or reinstall based on this result.'],
     network_settings_changed: false, ...setup };
   if (!status) return { service_ready: false, app_traffic_verified: false, stage: 'daemon_unavailable', next_calls: [],
-    next_actions: ['Run proxyfan status; inspect the daemon log or install the shared service. The MCP connection remains usable.', 'Use search_docs with query="disconnect".'],
+    next_actions: ['Run npx --yes proxyfan@latest status; inspect the daemon log or install the shared service. The MCP connection remains usable.', 'Use search_docs with query="disconnect".'],
     network_settings_changed: false, workflows: setupWorkflows().workflows, ...setup };
   const ownRoutingActive = status.routing_claims ? status.routing_claims.some(c => c.mine && c.state === 'active') : status.routing_active;
   const target = args.url ? new URL(args.url) : null;

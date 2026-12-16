@@ -160,7 +160,7 @@ export function createDaemonPacServer({ env = process.env, log = logLine, retryD
           if (error.reason === 'unresponsive') {
             if (attempt < retryDelaysMs.length) { await wait(retryDelaysMs[attempt]); continue; }
             throw Object.assign(error, { message: `Guardian PAC host on 127.0.0.1:${port} did not answer in time.`, retryable: true,
-              recovery: 'Retry shortly. If it persists, run `proxyfan doctor` to check the guardian.' });
+              recovery: 'Retry shortly. If it persists, run `npx --yes proxyfan@latest doctor` to check the guardian.' });
           }
           if (error.reason === 'foreign') {
             throw Object.assign(new Error(`PAC port :${port} is held by another process that is not the guardian PAC host. Free the port or pass a different pac_port.`),

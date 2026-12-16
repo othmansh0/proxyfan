@@ -316,7 +316,7 @@ export class ProxyEngine {
       this.server = null;
       this.port = null;
       if (e?.code === 'EADDRINUSE') {
-        const wrapped = new Error(`proxy port :${port} is busy — another process is listening (try \`proxyfan doctor\` to inspect and clear orphans).`);
+        const wrapped = new Error(`proxy port :${port} is busy — another process is listening (try \`npx --yes proxyfan@latest doctor\` to inspect and clear orphans).`);
         wrapped.code = 'PROXY_PORT_BUSY';
         wrapped.cause = e;
         throw wrapped;

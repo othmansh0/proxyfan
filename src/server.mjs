@@ -115,8 +115,8 @@ async function runStdio({ requireDaemon = false } = {}) {
       if (daemonExpected) {
         throw Object.assign(new Error('The shared daemon is unavailable after a bounded readiness wait. This MCP connection remains open.'), {
           code: 'DAEMON_UNAVAILABLE', retryable: true,
-          recovery: ['Run proxyfan status and inspect the daemon stderr log.',
-            'If not installed, run proxyfan install with the capture options for your workflow.',
+          recovery: ['Run npx --yes proxyfan@latest status and inspect the daemon stderr log.',
+            'If not installed, run npx --yes proxyfan@latest init (or npx --yes proxyfan@latest install with the capture options for your workflow).',
             'Retry the tool call after daemon recovery; do not restart the MCP client.'],
         });
       }
@@ -688,7 +688,7 @@ async function runSetup() {
   if (!process.stdin.isTTY) throw Object.assign(new Error('Interactive setup needs a terminal. Use the set-up-capture MCP prompt in chat instead.'), { code: 'INTERACTIVE_TERMINAL_REQUIRED' });
   const handshake = await readHandshake();
   if (!handshake || !await probeDaemon(handshake.controlUrl, handshake.token)) {
-    throw new Error('Install or start the shared service first with: proxyfan install --no-routing --no-trust-ca (using npx? run npx proxyfan init first)');
+    throw new Error('Install or start the shared service first with: npx --yes proxyfan@latest init');
   }
   const terminal = createInterface({ input: process.stdin, output: process.stdout });
   try {

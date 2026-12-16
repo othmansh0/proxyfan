@@ -317,7 +317,7 @@ test('guidance leads iOS work with app capture and ends it with stop_app_capture
   assert.match(other, /stop_app_capture before capturing a different app/);
   const server = await fs.readFile(new URL('../src/server.mjs', import.meta.url), 'utf8');
   const setup = server.slice(server.indexOf('async function runSetup'), server.indexOf('async function main'));
-  assert.match(setup, /npx proxyfan init/);
+  assert.match(setup, /npx --yes proxyfan@latest init/);
 });
 
 test('repeated start for the same target stays a reuse after expiry restarts nothing', async t => {

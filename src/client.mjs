@@ -39,7 +39,7 @@ const dispatch = rememberCaptureLease(async (tool, args, context = {}) => {
     return gettingStarted(args, status, { daemonReachable: Boolean(handshake) });
   }
   if (!handshake) throw Object.assign(new Error('The shared daemon is unavailable. This MCP bridge remains connected; use get_started or search_docs for recovery.'), {
-    code: 'DAEMON_UNAVAILABLE', retryable: true, recovery: ['Run proxyfan status and inspect its daemon log.', 'Retry after recovery; no MCP restart is needed.'],
+    code: 'DAEMON_UNAVAILABLE', retryable: true, recovery: ['Run npx --yes proxyfan@latest status and inspect its daemon log.', 'Retry after recovery; no MCP restart is needed.'],
   });
   const result = await callDaemon({ ...handshake, client: caller, tool, args, signal: context.signal });
   if (tool === 'acquire_capture_lease') client.task_id = normalizeTaskId(result?.task_id) ?? caller.task_id;
