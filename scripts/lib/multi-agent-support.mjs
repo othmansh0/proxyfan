@@ -81,6 +81,8 @@ export async function runMultiAgent(config) {
       clients.at(-1).pid = transport.pid;
       transport.stderr?.on('data', () => {});
       await call(i, 'get_started', { task_id: `task-${i}` });
+      // get_started labels only its own call; a task lease sets the bridge's task.
+      await call(i, 'acquire_capture_lease', { task_id: `task-${i}` });
     }
     const owners = [];
     const claimIds = [];
@@ -156,7 +158,11 @@ export async function runMultiAgent(config) {
     await call(0, 'create_breakpoint', { url: 'http://a.test/paused', scope: 'mine', direction: 'request' });
     const paused = request({ host: '127.0.0.1', port: ports[0], path: 'http://a.test/paused' }, { timeoutMs: scaled(15000) });
     paused.catch(() => {});
-    const pending = await until(async () => (await call(1, 'list_pending_breakpoints')).breakpoints[0]);
+    // Breakpoint lists default to the caller's own pauses; any agent may still resolve one by ID.
+    const pending = await until(async () => (await call(1, 'list_pending_breakpoints', { scope: 'all' })).breakpoints[0]);
+    const minePaused = await call(1, 'list_pending_breakpoints');
+    assert.equal(minePaused.breakpoints.length, 0);
+    assert.ok(minePaused.hidden_count >= 1);
     await traffic('b.test');
     await call(1, 'resolve_breakpoint', { breakpoint_id: pending.id ?? pending.breakpoint_id, action: 'respond', response: { statusCode: 200, body: 'resolved' } });
     assert.equal((await paused).status, 200);

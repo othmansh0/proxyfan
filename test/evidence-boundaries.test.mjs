@@ -70,7 +70,7 @@ test('ownership guidance describes resource-scoped task leases', async () => {
   const text = searchHelp('ownership', 20).results.find(r => r.id === 'ownership').text;
   for (const value of [text, SERVER_INSTRUCTIONS]) {
     assert.match(value, /resource-scoped/);
-    assert.match(value, /[Bb]reakpoint resolution is always allowed/);
+    assert.match(value, /any agent may resolve (one|any breakpoint) by ID/);
     assert.doesNotMatch(value, /cannot change shared controls during the lease/);
   }
 });
