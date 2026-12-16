@@ -514,6 +514,25 @@ test('a reconnected owner (new client id, same task) counts as the owner', async
   }
 });
 
+test('taking a task back by its lease token moves its routing claim and app-capture access to the new client id', async t => {
+  const reconnected = { client_id: 'client-owner-2', task_id: owner.task_id };
+  const f = await fixture(t, { alive: new Set([owner.client_id, peer.client_id, reconnected.client_id]) });
+  await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);
+  const lease = await f.tools.acquire_capture_lease({ task_id: owner.task_id }, owner);
+  await f.tools.set_proxy_routing({ domains: ['own.test'], duration_seconds: 7200, capture_lease_id: lease.capture_lease_id }, owner);
+  await start(f, { capture_lease_id: lease.capture_lease_id });
+  f.alive.delete(owner.client_id); // the bridge restarted with a new client id
+  const adopted = await f.tools.acquire_capture_lease({ task_id: owner.task_id, capture_lease_id: lease.capture_lease_id }, reconnected);
+  assert.equal(adopted.status, 'adopted');
+  // The claim now belongs to the new client: clearing "mine" removes it.
+  const cleared = await f.tools.clear_proxy_routing({ capture_lease_id: lease.capture_lease_id }, reconnected);
+  assert.deepEqual(cleared.removed_claims.map(c => [c.client_id, c.task_id]), [[reconnected.client_id, owner.task_id]]);
+  assert.deepEqual(cleared.removed_other_claims, []);
+  // Rules the new client adds apply to the running app capture.
+  assert.equal(f.engine.appRoute.inScope({ client_id: reconnected.client_id }), true);
+  assert.equal(f.engine.appRoute.inScope({ client_id: peer.client_id }), false);
+});
+
 test('a legacy client that joined the capture blocks the owner\'s automatic end in finish_capture_task', async t => {
   const f = await fixture(t);
   await f.tools.start_proxy({ port: 0, auto_setup: false }, owner);

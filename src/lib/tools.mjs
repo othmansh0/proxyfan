@@ -299,7 +299,18 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return routingResult(status, context);
   }
 
-  const captureLease = new CaptureLease({ registry: clientRegistry, clock: now });
+  // A task taken back by its lease token (new client id, same task) keeps its
+  // routing claims and its access to the app capture it started or joined.
+  const captureLease = new CaptureLease({ registry: clientRegistry, clock: now, onAdopted: async ({ task_id, from_client_id, to_client_id }) => {
+    const moved = await claims.reassignClaims({ from_client_id, to_client_id, task_id });
+    for (const c of moved) claimDetails.set(c.claim_id, c);
+    if (moved.length) invalidateRouting();
+    const app = Boolean(appScope && (appParticipants.has(from_client_id)
+      || (appOwner?.client_id === from_client_id && (appOwner.task_id ?? null) === (task_id ?? null))));
+    if (app) appParticipants.add(to_client_id);
+    await recordRuntimeEvent('capture_lease_adopted', { details: { task_id, from_client_id, to_client_id,
+      routing_claims_moved: moved.length, app_capture_access: app } });
+  } });
   let simWatchStop = null;
   let appGateway = null;
   let appScope = null;
