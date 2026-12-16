@@ -648,6 +648,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       code: 'CAPTURE_ALREADY_RUNNING', details: { capture_scope: appScope, active_session_id: engine.sessionId },
       recovery: ['Reuse the running capture with get_flows/get_flow_detail.', 'Call stop_app_capture only when replacing that capture is intended.'],
     });
+    // Cancel is honoured only until the first change (session or routing);
+    // after that the call completes or rolls back through the catch below.
+    throwIfAborted(context.signal);
     // The installed daemon always runs the proxy. Attach the app gateway to it
     // instead of refusing; guardGlobal already ensured no other live client
     // holds routing claims.
@@ -662,6 +665,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       code: 'APP_PROXY_PORT_CONFLICT', recovery: ['Use the default app gateway port or choose a port different from the daemon proxy port.'],
     });
     const app = await appOps.resolveApplication(args);
+    throwIfAborted(context.signal);
     // A running proxy cannot switch sessions without splitting in-flight
     // flows, so a reused proxy keeps recording into its active session.
     const session = reuseEngine
@@ -854,6 +858,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       boot_shutdown: args.boot_shutdown ?? false,
       restart_apps,
       bundle_id: args.bundle_id,
+      signal: context.signal,
     });
   }
 
@@ -1107,6 +1112,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       simulator_watcher: simWatchStop ? 'running' : 'stopped',
       recent_simulator_events: simWatcherEvents.slice(-10),
       breakpoints: engine.breakpoints.getStatus(),
+      recent_operations: recentOperations.get(owner(context).client_id) ?? [],
       storage,
       capture_storage_policy: engine.captureBodyMode,
       persistence_queue_depth: engine.flowPersistence.size,
@@ -2909,6 +2915,30 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       const result = resourceMutation.then(() => mutateResource(args, context));
       resourceMutation = result.catch(() => {});
       return result;
+    };
+  }
+  // Last results of the long serial tools, per caller, so an agent whose call
+  // timed out or was cancelled can tell "finished later" from "failed".
+  // client_id -> last 8 results, shown only to that caller (get_proxy_status).
+  const recentOperations = new Map();
+  for (const name of ['start_app_capture', 'stop_app_capture', 'setup_simulator_certificate', 'trust_ca_on_simulators',
+    'setup_xcode_preview_certificate', 'restart_sim_apps', 'set_proxy_routing', 'start_proxy', 'stop_proxy']) {
+    const fn = tools[name];
+    tools[name] = async (args = {}, context = {}) => {
+      const started_at = new Date(now()).toISOString();
+      const record = (ok, error_code, summary) => {
+        const id = owner(context).client_id;
+        const list = [...(recentOperations.get(id) ?? []), { tool: name, started_at, finished_at: new Date(now()).toISOString(),
+          ok, error_code, summary: String(summary ?? '').slice(0, 200) }].slice(-8);
+        recentOperations.delete(id);
+        recentOperations.set(id, list);
+        if (recentOperations.size > 64) recentOperations.delete(recentOperations.keys().next().value);
+      };
+      try {
+        const result = await fn(args, context);
+        record(true, null, typeof result?.status === 'string' ? result.status : 'completed');
+        return result;
+      } catch (error) { record(false, error?.code ?? 'TOOL_FAILED', error?.message ?? error); throw error; }
     };
   }
   // The daemon must still release sockets/routing on SIGTERM while a task

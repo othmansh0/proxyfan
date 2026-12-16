@@ -120,6 +120,8 @@ const proxyStatusSchema = z.looseObject({
   flows_count: z.number().int().nonnegative().optional(),
   mock_rules_count: z.number().int().nonnegative().optional(),
   simulator_watcher: z.enum(['running', 'stopped']).optional(),
+  recent_operations: z.array(z.looseObject({ tool: z.string(), started_at: z.string(), finished_at: z.string(), ok: z.boolean(),
+    error_code: z.string().nullable(), summary: z.string() })).max(8).optional(),
   persistence_queue_depth: z.number().int().nonnegative().optional(),
   persistence_health: z.looseObject({
     ok: z.boolean(), fail_closed: z.boolean(), failures_total: z.number().int().nonnegative(),

@@ -249,6 +249,7 @@ export async function setupSimulatorCertificates({
   restart_apps = false,
   bundle_id,
   device_set,
+  signal,
 } = {}) {
   const certificate = await inspectCertificate(cert_path);
   if (!certificate.ok) return { ok: false, certificate, results: [] };
@@ -271,6 +272,14 @@ export async function setupSimulatorCertificates({
   const results = missing.map(udid => ({ udid, status: 'not_found', certificate_imported: false,
     recovery: 'No available Simulator has this UDID. Check list_simulator_apps or `xcrun simctl list devices`.' }));
   for (const sim of listed.simulators) {
+    // Cancel only between devices, never inside one device's install-and-restart.
+    if (signal?.aborted) {
+      const done = listed.simulators.indexOf(sim);
+      const untouched = listed.simulators.slice(done).map(s => ({ ...s, status: 'cancelled', certificate_imported: false,
+        recovery: 'Cancelled before this Simulator was touched. Rerun setup_simulator_certificate for it.' }));
+      throw Object.assign(new Error(`Certificate setup was cancelled after ${done} of ${listed.simulators.length} Simulator(s).`), {
+        code: 'REQUEST_CANCELLED', retryable: true, details: { results: [...results, ...untouched] } });
+    }
     // A Booting device belongs to the user: wait for it, never shut it down.
     const initiallyBooted = sim.state === 'Booted' || sim.state === 'Booting';
     if (sim.state === 'Shutting Down') {
