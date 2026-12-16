@@ -48,7 +48,28 @@ test('a burst shares a fresh socket snapshot and process verification instead of
   assert.equal(classify.status().coverage, 'observed');
   await classify({ remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 });
   assert.equal(socketLookups, 2, 'later connections must not reuse stale port ownership');
-  assert.equal(processChecks, 2, 'PID identity must not outlive a socket batch');
+  assert.equal(processChecks, 1, 'the slow process check is cached per pid and executable (see app-classifier-latency)');
+});
+
+test('PID identity does not outlive the short cache: a replaced process with the same pid and path is checked again', async () => {
+  let clock = 1_000_000, processChecks = 0, alive = true;
+  const classify = createAppClassifier({ appPath: '/sim/Selected.app', realpath: async (value) => value, now: () => clock,
+    verifyProcess: async () => { processChecks += 1; return alive; },
+    execute: async (file) => ({ stdout: file === '/usr/sbin/lsof' ? 'p200\nn127.0.0.1:50000->127.0.0.1:8083\n' : '/sim/Selected.app/Selected' }) });
+  const socket = { remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 };
+  assert.equal(await classify(socket), 'selected');
+  assert.equal(processChecks, 1);
+  alive = false; // the selected process exits; another Simulator's process reuses pid 200 and the same runtime path
+  clock += 5_000;
+  assert.equal(await classify(socket), 'other', 'a batch after the 5 s cache checks the process again');
+  assert.equal(processChecks, 2, 'PID identity must not outlive the short cache');
+  clock += 2_000;
+  alive = true;
+  assert.equal(await classify(socket), 'selected', 'a negative result is kept for at most 2 s');
+  assert.equal(processChecks, 3);
+  clock += 1_000;
+  assert.equal(await classify(socket), 'selected');
+  assert.equal(processChecks, 3, 'a positive result is still reused within 5 s');
 });
 
 test('reinstall refreshes the bundle path only for a positively verified selected Simulator process', async () => {
@@ -133,4 +154,23 @@ test('a reinstalled app on another Simulator is never a reinstall candidate', as
     execute: async (file) => ({ stdout: file === '/usr/sbin/lsof' ? 'p200\nn127.0.0.1:50000->127.0.0.1:8083\n'
       : `/Users/x/Library/Developer/CoreSimulator/Devices/${other}/data/Containers/Bundle/Application/C/Selected.app/Selected` }) });
   assert.equal(await classify({ remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 }), 'other');
+});
+
+test('connections from WebKit\'s networking process are counted, and still classified as other', async () => {
+  const runtime = '/Library/Developer/CoreSimulator/Volumes/iOS_23A343/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.0.simruntime/Contents/Resources/RuntimeRoot';
+  const executables = {
+    200: `${runtime}/System/Library/ExtensionKit/Extensions/NetworkingExtension.appex/NetworkingExtension`,
+    201: `${runtime}/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.Networking.xpc/com.apple.WebKit.Networking`,
+    202: `${runtime}/usr/libexec/nsurlsessiond`,
+    203: '/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking',
+  };
+  const classify = createAppClassifier({ appPath: container('A'), realpath: async (value) => value,
+    verifyProcess: async () => assert.fail('simctl spawn must not run for WebKit'),
+    execute: async (file, args) => ({ stdout: file === '/usr/sbin/lsof'
+      ? 'p200\nn127.0.0.1:50000->127.0.0.1:8083\np201\nn127.0.0.1:50001->127.0.0.1:8083\np202\nn127.0.0.1:50002->127.0.0.1:8083\np203\nn127.0.0.1:50003->127.0.0.1:8083\n'
+      : executables[args[1]] }) });
+  const results = await Promise.all([50000, 50001, 50002, 50003, 50000].map(remotePort => classify({ remoteAddress: '127.0.0.1', remotePort, localPort: 8083 })));
+  assert.deepEqual(results, ['other', 'other', 'other', 'other', 'other']);
+  assert.equal(classify.status().webkit_networking_count, 3, 'the Mac\'s own WebKit process is not counted');
+  assert.equal(classify.status().connections.other, 5);
 });

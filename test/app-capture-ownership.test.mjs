@@ -1,6 +1,7 @@
 // End-to-end app-only capture through the real tools, gateway and engine,
 // with the Simulator side effects and networksetup replaced by fakes. Runs in
 // the per-process temporary state directory that node --test provides.
+import { rejectEmptyPacUrl } from './fixtures/networksetup-errors.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -18,12 +19,19 @@ const UDID = 'ABCDEF01-2345-6789-ABCD-EF0123456789';
 const owner = { client_id: 'client-owner', task_id: 'task-a' };
 const peer = { client_id: 'client-peer', task_id: 'task-b' };
 
+// macOS cannot clear a PAC URL: a restore with no earlier URL switches the
+// flag off and leaves our inactive PAC URL.
+const assertRestoredOff = actual => {
+  assert.equal(actual.enabled, false);
+  assert.match(actual.url, /^http:\/\/127\.0\.0\.1:\d+\/proxy\.pac$/);
+};
+
 function fakeNetworksetup() {
   const actual = { enabled: false, url: '' };
   const run = async (_file, [command, _service, value]) => {
     if (command === '-getautoproxyurl') return { stdout: `URL: ${actual.url}\nEnabled: ${actual.enabled ? 'Yes' : 'No'}\n` };
     if (command === '-getwebproxy' || command === '-getsecurewebproxy') return { stdout: 'Enabled: No\n' };
-    if (command === '-setautoproxyurl') actual.url = value;
+    if (command === '-setautoproxyurl') { rejectEmptyPacUrl(command, value); actual.url = value; }
     if (command === '-setautoproxystate') actual.enabled = value === 'on';
     return { stdout: '' };
   };
@@ -44,12 +52,13 @@ const appOps = {
 async function fixture(t, { alive = new Set([owner.client_id, peer.client_id]) } = {}) {
   await clearState();
   await fs.rm(path.join(STATE_DIR, 'routing-claims.json'), { force: true });
-  let clock = Date.now(), fire = null;
+  let clock = Date.now(), seq = 0;
+  const timers = new Map(); // fake timers fire in due order as the clock advances
   const net = fakeNetworksetup();
   const engine = new ProxyEngine();
   const pac = new PacServer();
   const tools = makeTools({ engine, pacServer: pac, mode: 'daemon', run: net.run, select: async () => 'Fake', pacPort: 0,
-    now: () => clock, setTimer: fn => { fire = fn; return 1; }, clearTimer: () => {},
+    now: () => clock, setTimer: (fn, ms = 0) => { timers.set(++seq, { fn, at: clock + ms }); return seq; }, clearTimer: id => { timers.delete(id); },
     clientRegistry: { isAlive: id => alive.has(id) },
     hostCertificateStatus: async () => ({ trusted: true, ok: true }), appCaptureOps: appOps });
   const origin = http.createServer((req, res) => res.end(`origin ${req.url}`));
@@ -68,7 +77,7 @@ async function fixture(t, { alive = new Set([owner.client_id, peer.client_id]) }
     await Promise.all(engine.flowPersistence?.values?.() ?? []);
   };
   return { tools, engine, pac, net, origin, get, settle, alive,
-    advance: async ms => { clock += ms; await fire?.(); } };
+    advance: async ms => { clock += ms; for (const [id, timer] of [...timers].sort((a, b) => a[1].at - b[1].at)) if (timer.at <= clock && timers.has(id)) { timers.delete(id); await timer.fn(); } } };
 }
 
 const appPac = (body, port) => body.includes('shExpMatch(host, "*")') && body.includes(`PROXY 127.0.0.1:${port}; DIRECT`);
@@ -139,7 +148,7 @@ test('claim expiry, peer clears and presence loss never rewrite or clear the app
   f.alive.delete(peer.client_id);
   const started = await f.tools.start_app_capture({ udid: UDID, bundle_id: 'com.example.app', port: 0, pac_port: 0 }, owner);
   assert.ok(appPac(f.pac.body, started.port));
-  assert.ok(f.pac.leaseTimer, 'the app-capture lease is armed');
+  assert.ok(f.engine.appRoute, 'the app capture is running');
 
   await f.advance(600_001); // the owner's claim expires
   assert.ok(appPac(f.pac.body, started.port), 'expiry did not rewrite the PAC');
@@ -147,10 +156,10 @@ test('claim expiry, peer clears and presence loss never rewrite or clear the app
   assert.ok(appPac(f.pac.body, started.port), 'a peer clear did not tear down app routing');
   assert.equal((await readState()).routing_active, true);
   assert.equal(f.net.actual.enabled, true);
-  assert.ok(f.pac.leaseTimer, 'the app-capture lease survived');
+  assert.ok(f.engine.appRoute, 'the app capture survived');
 
   await f.tools.stop_proxy({}, owner);
-  assert.deepEqual(f.net.actual, { enabled: false, url: '' });
+  assertRestoredOff(f.net.actual);
   assert.equal(f.engine.appRoute, null);
 });
 
@@ -174,7 +183,7 @@ test('guardian-hosted app routing honours its duration and serves DIRECT afterwa
   // The daemon also restores macOS settings when the lease ends.
   await new Promise(resolve => setTimeout(resolve, 1300));
   assert.equal((await readState()).routing_active, false);
-  assert.deepEqual(net.actual, { enabled: false, url: '' });
+  assertRestoredOff(net.actual);
 });
 
 test('a failed restore never leaves stale app routing aimed at the next proxy', async t => {

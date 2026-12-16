@@ -11,7 +11,7 @@ import { promises as fs } from 'node:fs';
 import { existsSync } from 'node:fs';
 
 import { CA_CERT, CA_DIR, ensureCA, rotateCA, removeOwnedMockBody } from './proxy.mjs';
-import { applyPacRouting, clearPacRouting, getAutoProxyState, validateRoutingDomains, createRoutingController, pickActiveNetworkService } from './pac.mjs';
+import { applyPacRouting, clearPacRouting, getAutoProxyState, validateRoutingDomains, createRoutingController, pickActiveNetworkService, armLeaseTimer } from './pac.mjs';
 import { createRoutingClaimsStore, validateDeviceUdids } from './routing-claims.mjs';
 import { LEGACY_CLIENT_ID } from './client-identity.mjs';
 import { gettingStarted, searchHelp, setupWorkflows } from './guidance.mjs';
@@ -46,7 +46,7 @@ import { DeviceOnboardingPortal } from './device-onboarding.mjs';
 import {
   composeHttpRequest, diffFlows, generateRequestCode, generateSwiftUrlSession, parseCurlCommand,
 } from './request-tools.mjs';
-import { analyzeFlows, evaluateCaptureAssertions } from './analytics.mjs';
+import { analyzeFlows, evaluateCaptureAssertions, isPassthroughFlow as passthroughFlow } from './analytics.mjs';
 import { decodeProtobuf, inspectGraphQLBody, parseGrpcFrames, protocolCapabilities } from './protocols.mjs';
 import { ReverseProxyManager } from './reverse-proxy.mjs';
 import { ruleUrlMatchers, urlPattern } from './url-match.mjs';
@@ -88,6 +88,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   hostCertificateStatus = getHostCertificateStatus,
   // Simulator side effects of start_app_capture; tests inject fakes.
   appCaptureOps = {},
+  // Daemon engine options; an engine start that omits an option inherits it.
+  engineDefaults = {},
 }) {
   const appOps = {
     resolveApplication: resolveSimulatorApplication, trustDevices: trustCaOnSimulators,
@@ -110,7 +112,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   // renewal or another client's clear must not rewrite or clear it meanwhile.
   let appCaptureStarting = false;
   const routingController = () => controller ??= createRoutingController({ claims, pacServer,
-    networkService, proxyPort: () => engine.port, pacPort: routingOptions.pac_port ?? pacPort,
+    networkService, proxyPort: () => engine.port, pacPort: () => routingOptions.pac_port ?? pacPort,
     run, select: service => select ? select(routingOptions.network_service ?? service)
       : pickActiveNetworkService(routingOptions.network_service ?? service),
     now, setTimer, clearTimer, paused: () => appCaptureStarting || Boolean(appGateway) });
@@ -119,11 +121,21 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   engine.breakpointScope = createBreakpointScope({ listClaims: () => claims.listClaims(),
     isAlive: id => id !== LEGACY_CLIENT_ID && Boolean(clientRegistry?.isAlive(id)), now });
   engine.breakpointScope({});
-  async function guardGlobal(args, context) {
-    if (args.force === true) return;
-    const ids = new Set((await claims.listClaims()).filter(c => c.client_id !== owner(context).client_id
+  async function otherLiveClientIds(context, { appCapture = false, routingClaims = true } = {}) {
+    // Ending only the app capture re-syncs other clients' claims, so they don't block it.
+    const ids = new Set((routingClaims ? await claims.listClaims() : []).filter(c => c.client_id !== owner(context).client_id
       && c.client_id !== LEGACY_CLIENT_ID && clientRegistry?.isAlive(c.client_id)).map(c => c.client_id));
-    if (ids.size) throw Object.assign(new Error(`${ids.size} other live client(s) hold routing claims.`), {
+    // Only the owner or a participant may end an app capture another live client uses.
+    const me = owner(context).client_id;
+    if (appCapture && (appGateway || appScope) && me !== appOwner?.client_id && !appParticipants.has(me)) {
+      for (const id of [appOwner?.client_id, ...appParticipants]) if (id && id !== me && clientRegistry?.isAlive(id)) ids.add(id);
+    }
+    return ids;
+  }
+  async function guardGlobal(args, context, { appCapture = false, routingClaims = true } = {}) {
+    if (args.force === true) return;
+    const ids = await otherLiveClientIds(context, { appCapture, routingClaims });
+    if (ids.size) throw Object.assign(new Error(`${ids.size} other live client(s) hold routing claims${appCapture && (appGateway || appScope) ? ' or use the app capture' : ''}.`), {
       code: 'OTHER_CLIENTS_ACTIVE', details: { other_clients_active: ids.size }, retryable: false,
       recovery: ['Use your own routing or rules, or coordinate with other clients before using force: true.'],
     });
@@ -133,9 +145,17 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   }
   async function restartForCaller(args, context) {
     const devices = args.udid ? [args.udid] : await claimedDevices(context);
-    if (!devices.length) return restartApps({ ...args });
+    if (!devices.length) {
+      // restartApps reports one target's skip as a string; every result lists skips as { udid?, reason } entries.
+      const report = await restartApps({ ...args });
+      return { ...report, skipped: Array.isArray(report.skipped) ? report.skipped
+        : report.skipped ? [{ ...(args.udid ? { udid: args.udid } : {}), reason: report.skipped }] : [] };
+    }
     const reports = await Promise.all(devices.map(udid => restartApps({ ...args, udid })));
-    return { restarted: reports.flatMap(r => r.restarted ?? []), failed: reports.flatMap(r => r.failed ?? []) };
+    return { ok: reports.every(r => r.ok !== false), restarted: reports.flatMap(r => r.restarted ?? []), failed: reports.flatMap(r => r.failed ?? []),
+      devices: reports.flatMap(r => r.devices ?? []),
+      skipped: reports.flatMap((r, i) => r.skipped ? [{ udid: devices[i], reason: r.skipped }] : []),
+      ...(reports.find(r => r.preflight) ? { preflight: reports.find(r => r.preflight).preflight } : {}) };
   }
   async function resolveScope(context = {}, requestedScope) {
     const client_id = context.client_id ?? LEGACY_CLIENT_ID;
@@ -143,14 +163,20 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (!['mine', 'all'].includes(mode)) throw new Error('scope must be mine or all');
     const rows = mode === 'mine' ? (await claims.listClaims()).filter(c => c.client_id === client_id) : [];
     const devices = [...new Set(rows.flatMap(c => c.device_udids ?? []))];
-    // App-only capture stamps its flows with the selected Simulator. They
-    // belong to the agent(s) that started or joined it; a capture started
-    // without a client identity (the setup wizard) is shared.
-    if (mode === 'mine' && appScope && appCaptureVisibleTo(client_id) && !devices.includes(appScope.device_id)) devices.push(appScope.device_id);
+    // App-only capture flows (attribution 'app') belong to the agent that
+    // started the capture (owner_client) and the agents that joined it; a
+    // capture started without a client identity (the setup wizard) is shared.
+    const app_grants = mode === 'mine' ? await appCaptureGrants(client_id) : [];
+    const appVisible = flow => flow.attribution === 'app' && (flow.owner_client == null || app_grants.some(g => g.owner_client === flow.owner_client
+      && (g.owner_task ?? null) === (flow.owner_task ?? null) && g.device_udid === flow.device_udid));
+    // A task taken over by its lease token: the evidence its earlier holders
+    // recorded for it is the caller's while the caller holds that lease.
+    const task_grants = mode === 'mine' && client_id !== LEGACY_CLIENT_ID ? await captureLease.heldTaskGrants(client_id) : [];
+    const taskGranted = flow => task_grants.some(g => g.owner_client === flow.owner_client && g.owner_task === flow.owner_task);
     const domains = [...new Set(rows.flatMap(c => c.domains))];
     const hosts = domains.map(d => new RegExp('^' + d.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.') + '$', 'i'));
-    return { mode, client_id, devices, domains, predicate: flow => mode === 'all' || flow.owner_client === client_id ||
-      devices.includes(flow.device_udid) || ((!flow.attribution || ['unknown', 'ambiguous'].includes(flow.attribution)) && hosts.some(re => re.test(flow.request?.hostname ?? safeHostname(flow.request?.url) ?? ''))) };
+    return { mode, client_id, devices, domains, app_grants, task_grants, taskGranted, predicate: flow => mode === 'all' || flow.owner_client === client_id || taskGranted(flow) ||
+      devices.includes(flow.device_udid) || appVisible(flow) || ((!flow.attribution || ['unknown', 'ambiguous'].includes(flow.attribution)) && hosts.some(re => re.test(flow.request?.hostname ?? safeHostname(flow.request?.url) ?? ''))) };
   }
   const scopeMeta = (scope, hidden_count = 0) => ({ scope_applied: scope.mode, hidden_count });
   async function scopedPage(args, scope) {
@@ -246,7 +272,16 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     routingOptions = { network_service: args.network_service, pac_port: args.pac_port };
     const control = routingController();
     const before = await control.status();
-    const state = await readState();
+    let state = await readState();
+    // A restore that stopped halfway or lost its state write left our PAC URL or
+    // the prior URL: finish it, then claim. Any other URL is an external change.
+    if (state?.routing_active && state.routing_phase === 'restoring') {
+      const actual = await getAutoProxyState(state.network_service, run);
+      if (!actual.unreadable && [state.pac_url, state.prior_auto_proxy?.url ?? ''].includes(actual.url)) {
+        await clearPacRouting({ pacServer, run });
+        state = await readState();
+      }
+    }
     // A pre-claims runtime remains untouched until explicitly cleared.
     if (state?.routing_active && !before.claims.length) throw Object.assign(new Error('Clear legacy routing explicitly before creating claims.'), { code: 'ROUTING_OWNED' });
     if (state?.routing_active) {
@@ -282,13 +317,41 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return routingResult(status, context);
   }
 
-  const captureLease = new CaptureLease({ registry: clientRegistry, clock: now });
+  // A task taken back by its lease token (new client id, same task) keeps its
+  // routing claims and its access to the app capture it started or joined.
+  const captureLease = new CaptureLease({ registry: clientRegistry, clock: now, onAdopted: async ({ task_id, from_client_id, to_client_id }) => {
+    const moved = await claims.reassignClaims({ from_client_id, to_client_id, task_id });
+    for (const c of moved) claimDetails.set(c.claim_id, c);
+    if (moved.length) invalidateRouting();
+    const app = Boolean(appScope && (appParticipants.has(from_client_id)
+      || (appOwner?.client_id === from_client_id && (appOwner.task_id ?? null) === (task_id ?? null))));
+    if (app) appParticipants.add(to_client_id);
+    await recordRuntimeEvent('capture_lease_adopted', { details: { task_id, from_client_id, to_client_id,
+      routing_claims_moved: moved.length, app_capture_access: app } });
+  } });
   let simWatchStop = null;
   let appGateway = null;
   let appScope = null;
   let appOwner = null; // { client_id, task_id } of the start_app_capture caller; null client_id = shared
-  const appParticipants = new Set();
+  // A joiner is recorded durably so the capture's evidence stays readable
+  // after it stops (and across daemon restarts).
+  const appParticipants = new class extends Set {
+    add(clientId) {
+      if (appOwner?.client_id && appScope && clientId !== appOwner.client_id && !this.has(clientId)) {
+        Promise.resolve(engine.sessionStore.recordAppCaptureParticipant?.({ client_id: clientId, owner_client: appOwner.client_id,
+          owner_task: appOwner.task_id ?? null, device_udid: appScope.device_id })).catch(() => {});
+      }
+      return super.add(clientId);
+    }
+  }();
   const appCaptureVisibleTo = (clientId) => !appOwner?.client_id || appParticipants.has(clientId);
+  async function appCaptureGrants(clientId) {
+    const grants = [...(await Promise.resolve(engine.sessionStore.listAppCaptureParticipants?.(clientId)).catch(() => null) ?? [])];
+    if (appOwner?.client_id && appScope && appParticipants.has(clientId)) {
+      grants.push({ owner_client: appOwner.client_id, owner_task: appOwner.task_id ?? null, device_udid: appScope.device_id });
+    }
+    return grants;
+  }
   function installAppRoute(gateway, deviceId) {
     const attribution = { owner_client: appOwner?.client_id ?? null, owner_task: appOwner?.task_id ?? null,
       device_udid: deviceId, attribution: 'app' };
@@ -298,11 +361,32 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       inScope: ruleOwner => !ruleOwner?.client_id || ruleOwner.client_id === LEGACY_CLIENT_ID || appCaptureVisibleTo(ruleOwner.client_id),
     };
   }
+  // App capture owns its routing deadline. At expiry the whole capture ends
+  // (PAC restored, gateway stopped, claims re-synced), serialized with the
+  // mutating tools; a superseded timer is a no-op. The timer re-checks the
+  // wall clock, so a deadline passed while the Mac slept is enforced on wake.
+  const appExpiry = { leaseTimer: null };
+  let appExpiryToken = 0, appStartedEngine = false, appLegacyParticipant = false;
+  function armAppExpiry(seconds) {
+    const token = ++appExpiryToken;
+    armLeaseTimer(appExpiry, seconds * 1000, () => {
+      const expired = resourceMutation.then(() => token === appExpiryToken && (appGateway || appScope) ? endAppCapture({ reason: 'expired' }) : null);
+      resourceMutation = expired.catch(() => {});
+      expired.catch(error => logLine('daemon', 'app capture expiry cleanup failed', { message: error?.message ?? String(error) }));
+    }, { now, setTimer: setTimer ?? setTimeout, clearTimer: clearTimer ?? clearTimeout });
+  }
   function resetAppCapture() {
     appGateway = null; appScope = null; appOwner = null;
     appParticipants.clear();
     engine.appRoute = null;
+    if (appExpiry.leaseTimer != null) (clearTimer ?? clearTimeout)(appExpiry.leaseTimer);
+    appExpiry.leaseTimer = null; appExpiryToken++; appStartedEngine = false; appLegacyParticipant = false;
   }
+  // The capture owner, or a reconnected owner: a new client id with the same
+  // task id once the old client id is no longer alive.
+  const isAppOwner = (context, taskId = owner(context).task_id) => Boolean(appOwner?.client_id)
+    && (appOwner.client_id === owner(context).client_id
+      || (appOwner.task_id != null && appOwner.task_id === taskId && !clientRegistry?.isAlive(appOwner.client_id)));
   const simWatcherEvents = [];
   const onboardingPortal = new DeviceOnboardingPortal();
   const operatorUi = new OperatorUiServer({
@@ -394,6 +478,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       http_version: f.request?.http_version ?? f.response?.http_version ?? null,
       duration_ms: flowDurationMs(f),
       matched_rule_id: f.request?.matched_rule_id ?? null,
+      // A passthrough flow (for example an IP-literal CONNECT) is finished without a response.
+      ...(f.tls ? { tls: f.tls } : {}), ...(f.reason ? { reason: f.reason } : {}),
     };
     if (view === 'compact') for (const key of ['hostname', 'protocol', 'http_version', 'duration_ms']) delete summary[key];
     if (view === 'compact') for (const key of ['upstream_error', 'matched_rule_id']) if (summary[key] == null) delete summary[key];
@@ -472,10 +558,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (appGateway) throw Object.assign(new Error('App-only capture is active. Stop it before switching capture modes.'), { code: 'APP_CAPTURE_ACTIVE' });
     const {
       port, auto_setup = false, network_service, pac_port, tls_passthrough, max_body_size,
-      trust_host_ca = false, allow_remote = false, allowed_remote_ips = [],
-      remote_access_ttl_seconds = 3600,
-      capture_body_mode = 'text',
-      enable_socks = false,
+      trust_host_ca = false, allow_remote, allowed_remote_ips,
+      remote_access_ttl_seconds,
+      capture_body_mode,
+      enable_socks,
     } = args;
     if ((args.ca_key_path == null) !== (args.ca_cert_path == null)) {
       const error = new Error('ca_key_path and ca_cert_path must be provided together.');
@@ -494,15 +580,16 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (auto_setup) validateRoutingDomains(domains, { allowBroad: args.allow_broad_routing === true });
     const started = await engine.start({
       port: port ?? PROXY_PORT_DEFAULT,
-      tlsPassthrough: tls_passthrough,
+      // Explicit arguments win; omitted ones inherit the daemon's options.
+      tlsPassthrough: tls_passthrough ?? engineDefaults.tlsPassthrough,
       maxBodySize: max_body_size,
-      allowRemote: allow_remote,
-      allowedRemoteIps: allowed_remote_ips,
-      remoteAccessTtlSeconds: remote_access_ttl_seconds,
-      captureBodyMode: capture_body_mode,
-      enableSocks: enable_socks,
-      caKeyPath,
-      caCertPath,
+      allowRemote: allow_remote ?? engineDefaults.allowRemote ?? false,
+      allowedRemoteIps: allowed_remote_ips ?? engineDefaults.allowedRemoteIps ?? [],
+      remoteAccessTtlSeconds: remote_access_ttl_seconds ?? engineDefaults.remoteAccessTtlSeconds ?? 3600,
+      captureBodyMode: capture_body_mode ?? engineDefaults.captureBodyMode ?? 'text',
+      enableSocks: enable_socks ?? engineDefaults.enableSocks ?? false,
+      caKeyPath: caKeyPath ?? engineDefaults.caKeyPath ?? null,
+      caCertPath: caCertPath ?? engineDefaults.caCertPath ?? null,
       upstreamProxyConfig: upstream?.proxyConfig ?? null,
       upstreamProxyPublicConfig: upstream?.publicConfig ?? null,
     });
@@ -549,6 +636,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       ({ trust, routing } = await setupSimulatorRouting({
         certPath: activeCaCert,
         keyPath: engine.caKeyPath,
+        // Only the Simulators the caller named gate routing; another booted
+        // Simulator failing verification is reported, not fatal.
+        deviceIds: args.device_udid === undefined ? undefined : [args.device_udid].flat(),
         applyRouting: () => applyClaim({ ...args, domains }, context),
       }));
     } catch (error) {
@@ -557,9 +647,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       throw error;
     }
     const restartReport = !trust.trusted?.length
-      ? { restarted: [], skipped: 'certificate was not imported on a booted simulator' }
+      ? { restarted: [], skipped: [{ reason: 'certificate was not imported on a booted simulator' }] }
       : args.bundle_id ? await restartForCaller(args, context)
-        : { restarted: [], skipped: 'No bundle_id was given, so no apps were restarted. Relaunch the app under test, or pass bundle_id.' };
+        : { restarted: [], skipped: [{ reason: 'No bundle_id was given, so no apps were restarted. Relaunch the app under test, or pass bundle_id.' }] };
     const watcher = await start_sim_watcher({ interval: 5000 });
     return { ...started, auto_setup: true, host_certificate: hostCertificate, routing, trust, restart: restartReport, watcher };
   }
@@ -572,34 +662,55 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return listSimulatorApplications(args);
   }
 
+  // Safari's traffic comes from WebKit's networking process, never the app itself.
+  const SAFARI_BUNDLE_ID = 'com.apple.mobilesafari';
+  const SAFARI_WARNING = 'Safari loads pages through WebKit\'s networking process, which app-only capture cannot attribute. Use domain capture (set_proxy_routing) for Safari or web views.';
   async function start_app_capture(args = {}, context = {}) {
     await guardGlobal(args, context);
     const caller = owner(context);
-    if (engine.isRunning() && appScope?.bundle_id === args.bundle_id && appScope?.device_id === args.udid) {
+    // An identical retry that omitted udid is compared against the resolved Simulator.
+    const reuseUdid = args.udid ?? (engine.isRunning() && appScope?.bundle_id === args.bundle_id
+      ? await appOps.resolveApplication(args).then(app => app.device.udid, () => undefined) : undefined);
+    if (engine.isRunning() && appScope?.bundle_id === args.bundle_id && appScope?.device_id === reuseUdid) {
       const state = await readState();
       let routing = null;
       if (!state?.routing_active || args.duration_seconds !== undefined) {
         const applyRouting = () => applyPacRouting({ domains: ['*'], allowBroad: true,
-          networkService: args.network_service ?? state?.network_service,
-          pacPort: args.pac_port ?? state?.pac_port ?? PAC_PORT_DEFAULT,
+          networkService: args.network_service ?? state?.network_service ?? networkService,
+          pacPort: args.pac_port ?? state?.pac_port ?? pacPort, manageLease: false,
           proxyPort: appGateway.port, pacServer, durationSeconds: args.duration_seconds ?? 3600, ...routingCommands });
-        if (state?.routing_active) routing = await applyRouting();
-        else ({ routing } = await setupSimulatorRouting({
-          certPath: await activeCaCertificate(), keyPath: engine.caKeyPath,
-          trust: (certPath) => appOps.trustDevices(certPath, { device_ids: [args.udid] }), applyRouting,
-          ...(appOps.verifyCertificate ? { verify: appOps.verifyCertificate } : {}),
-        }));
+        try {
+          if (state?.routing_active) routing = await applyRouting();
+          else ({ routing } = await setupSimulatorRouting({
+            certPath: await activeCaCertificate(), keyPath: engine.caKeyPath,
+            trust: (certPath) => appOps.trustDevices(certPath, { device_ids: [appScope.device_id] }), applyRouting,
+            ...(appOps.verifyCertificate ? { verify: appOps.verifyCertificate } : {}),
+          }));
+        } catch (error) {
+          // A refusal before routing changed keeps the old capture and deadline;
+          // an apply that was rolled back left it unrouted, so end it cleanly.
+          if (!(await readState())?.routing_active) await endAppCapture({ context }).catch(cleanup => {
+            error.details = { ...error.details, cleanup_error: cleanup?.message ?? String(cleanup) };
+          });
+          throw error;
+        }
+        armAppExpiry(args.duration_seconds ?? 3600);
       }
       if (caller.client_id !== LEGACY_CLIENT_ID) appParticipants.add(caller.client_id);
+      else appLegacyParticipant = true; // blocks the owner's automatic end in finish_capture_task
       return { status: 'capturing_app', scope: appScope, port: appGateway.port, reused: true,
         session: await engine.sessionStore.getSession(engine.sessionId),
         routing, routing_expires_at: routing?.expires_at ?? state?.routing_expires_at ?? null,
+        ...(args.bundle_id === SAFARI_BUNDLE_ID ? { warnings: [SAFARI_WARNING] } : {}),
         next_actions: ['Existing capture was reused without restarting the app. Routing is renewed only when expired or duration_seconds is supplied. Inspect get_flows to verify the target request.'] };
     }
     if (appScope) throw Object.assign(new Error('Another app-only capture is active. Stop it before capturing a different app or Simulator.'), {
       code: 'CAPTURE_ALREADY_RUNNING', details: { capture_scope: appScope, active_session_id: engine.sessionId },
-      recovery: ['Reuse the running capture with get_flows/get_flow_detail.', 'Call stop_proxy only when replacing that capture is intended.'],
+      recovery: ['Reuse the running capture with get_flows/get_flow_detail.', 'Call stop_app_capture only when replacing that capture is intended.'],
     });
+    // Cancel is honoured only until the first change (session or routing);
+    // after that the call completes or rolls back through the catch below.
+    throwIfAborted(context.signal);
     // The installed daemon always runs the proxy. Attach the app gateway to it
     // instead of refusing; guardGlobal already ensured no other live client
     // holds routing claims.
@@ -614,6 +725,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       code: 'APP_PROXY_PORT_CONFLICT', recovery: ['Use the default app gateway port or choose a port different from the daemon proxy port.'],
     });
     const app = await appOps.resolveApplication(args);
+    throwIfAborted(context.signal);
     // A running proxy cannot switch sessions without splitting in-flight
     // flows, so a reused proxy keeps recording into its active session.
     const session = reuseEngine
@@ -629,7 +741,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     appParticipants.clear();
     if (appOwner.client_id) appParticipants.add(appOwner.client_id);
     try {
-      if (!reuseEngine) await start_proxy({ port: 0, auto_setup: false, tls_passthrough: args.tls_passthrough });
+      // Restart a stopped daemon engine on its configured port, not a random one.
+      if (!reuseEngine) await start_proxy({ port: mode === 'daemon' ? (await readState())?.daemon_proxy_port ?? 0 : 0, auto_setup: false, tls_passthrough: args.tls_passthrough });
+      appStartedEngine = !reuseEngine;
       ({ trust, routing } = await setupSimulatorRouting({
         certPath: await activeCaCertificate(), keyPath: engine.caKeyPath,
         trust: (certPath) => appOps.trustDevices(certPath, { device_ids: [app.device.udid] }),
@@ -640,7 +754,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
           await gateway.start(publicPort);
           installAppRoute(gateway, app.device.udid);
           return applyPacRouting({ domains: ['*'], allowBroad: true,
-            networkService: args.network_service, pacPort: args.pac_port ?? PAC_PORT_DEFAULT,
+            networkService: args.network_service ?? networkService, pacPort: args.pac_port ?? pacPort, manageLease: false,
             proxyPort: gateway.port, pacServer, durationSeconds: args.duration_seconds ?? 3600, ...routingCommands,
           });
         },
@@ -648,12 +762,13 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       appScope = { mode: 'app', bundle_id: args.bundle_id, device_id: app.device.udid,
         simulator: app.device.name, mac_keychain_changed: false,
         coverage: 'Only connections attributed to the selected app process are inspected. Background helpers and unknown owners pass through without capture.' };
+      armAppExpiry(args.duration_seconds ?? 3600);
       await patchState({ proxy_port: appGateway.port, capture_scope: appScope });
       const restart = args.restart_app === false ? null
         : await appOps.restartApp({ udid: app.device.udid, bundle_id: args.bundle_id, developer_dir: app.developerDir });
       if (restart?.failed?.length) throw Object.assign(new Error('The selected app could not be launched.'), { code: 'APP_LAUNCH_FAILED' });
       return { status: 'capturing_app', scope: appScope, port: appGateway.port, trust, routing, restart, session: session.session,
-        reused_running_proxy: reuseEngine,
+        reused_running_proxy: reuseEngine, ...(args.bundle_id === SAFARI_BUNDLE_ID ? { warnings: [SAFARI_WARNING] } : {}),
         network_scope: 'Mac proxy routing uses a local gateway; other apps are forwarded without inspection or storage.',
         next_actions: ['Trigger the app request, then call wait_for_flow or get_flows. App flows are attributed to this agent and Simulator.'] };
     } catch (error) {
@@ -677,11 +792,56 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   async function stopAppGateway() {
     let routingCleanupError = null;
     try { await clearPacRouting({ pacServer, run }); }
-    catch (error) { routingCleanupError = error?.message ?? String(error); await neutralizeRouting(); }
+    catch (error) {
+      routingCleanupError = { code: typeof error?.code === 'string' ? error.code : 'ROUTING_RESTORE_FAILED', message: error?.message ?? String(error) };
+      await neutralizeRouting();
+    }
     try { await appGateway?.stop(); } finally { resetAppCapture(); }
     await patchState({ proxy_port: engine.port, capture_scope: null,
-      ...(routingCleanupError ? { cleanup_error: routingCleanupError } : {}) });
+      ...(routingCleanupError ? { cleanup_error: routingCleanupError.message } : {}) });
     if ((await claims.listClaims({ now: now() })).length) await routingController().sync().catch(() => {});
+    return { routing_cleanup_error: routingCleanupError };
+  }
+
+  // Live clients other than the caller that use the proxy: routing claims,
+  // app-capture participants, live task leases, and reverse proxies the
+  // caller's own leases do not track (their owner is unknown).
+  async function proxyUsers(context) {
+    const me = owner(context).client_id;
+    const ids = await otherLiveClientIds(context);
+    for (const id of [appOwner?.client_id, ...appParticipants]) if (id && id !== me && clientRegistry?.isAlive(id)) ids.add(id);
+    const leases = await captureLease.mutate(data => Object.values(data.leases));
+    for (const lease of leases) if (lease.client_id !== me && lease.client_id !== LEGACY_CLIENT_ID && clientRegistry?.isAlive(lease.client_id)) ids.add(lease.client_id);
+    const mine = new Set(leases.filter(lease => lease.client_id === me).flatMap(lease => lease.resources ?? [])
+      .filter(r => r.kind === 'reverse_proxy').map(r => r.id));
+    for (const proxy of reverseProxies.list()) if (!mine.has(proxy.id)) ids.add(`reverse_proxy:${proxy.id}`);
+    return ids;
+  }
+
+  // Ends app capture; also stops the engine when start_app_capture started it,
+  // unless another live client uses that proxy. Expiry ends it the same way.
+  async function endAppCapture({ reason = 'stopped', context } = {}) {
+    if (!appGateway && !appScope) return { stopped: false, proxy_stopped: false, proxy_kept_reason: null };
+    const startedEngine = appStartedEngine;
+    const users = startedEngine ? await proxyUsers(context ?? { client_id: appOwner?.client_id ?? undefined, task_id: appOwner?.task_id }) : new Set();
+    const { routing_cleanup_error } = await stopAppGateway();
+    const proxy_stopped = startedEngine && users.size === 0;
+    if (proxy_stopped) await stop_proxy();
+    if (reason === 'expired') logLine('daemon', 'app capture expired', { proxy_stopped, other_clients_active: users.size });
+    if (routing_cleanup_error) logLine('daemon', 'app capture routing restore failed', { reason, ...routing_cleanup_error });
+    return { stopped: true, proxy_stopped, proxy_kept_reason: startedEngine && !proxy_stopped ? 'other_clients_active' : null,
+      ...(routing_cleanup_error ? { routing_cleanup_error } : {}) };
+  }
+
+  // The routing restore failed: macOS may still point at ProxyFan's PAC.
+  const routingCleanupWarning = error => `Routing restore failed (${error.code}): ${error.message} The recorded PAC settings are kept for recovery; check get_proxy_status.`;
+
+  async function stop_app_capture(args = {}, context = {}) {
+    await guardGlobal(args, context, { appCapture: !isAppOwner(context), routingClaims: false });
+    const { stopped, proxy_stopped, proxy_kept_reason, routing_cleanup_error } = await endAppCapture({ context });
+    return { status: stopped ? 'app_capture_stopped' : 'not_active', proxy_running: engine.isRunning(),
+      proxy_stopped, proxy_kept_reason, routing: await routingStatus(),
+      ...(routing_cleanup_error ? { routing_cleanup_error, warnings: [routingCleanupWarning(routing_cleanup_error)] } : {}) };
   }
 
   async function stop_proxy(_args = {}, { routingOnly = false, skipRouting = false, timeoutCapMs, graceMs } = {}) {
@@ -709,7 +869,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     await routingController().stop();
     let routingCleanupError = null;
     try { await clearPacRouting({ pacServer, run }); }
-    catch (error) { routingCleanupError = error?.message ?? String(error); await neutralizeRouting(); }
+    catch (error) {
+      routingCleanupError = { code: typeof error?.code === 'string' ? error.code : 'ROUTING_RESTORE_FAILED', message: error?.message ?? String(error) };
+      await neutralizeRouting();
+    }
     try { await appGateway?.stop(); } finally { resetAppCapture(); }
     const out = await engine.stop();
     await stop_sim_watcher();
@@ -719,10 +882,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       proxy_port: null,
       capture_scope: null,
       stopped_at: new Date().toISOString(),
-      ...(routingCleanupError ? { cleanup_error: routingCleanupError } : {}),
+      ...(routingCleanupError ? { cleanup_error: routingCleanupError.message } : {}),
     });
     return routingCleanupError
-      ? { ...out, status: 'stopped_with_routing_warning', routing_cleanup_error: routingCleanupError }
+      ? { ...out, status: 'stopped_with_routing_warning', routing_cleanup_error: routingCleanupError, warnings: [routingCleanupWarning(routingCleanupError)] }
       : out;
   }
 
@@ -773,6 +936,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   const restartAppsDefault = args => args.restart_apps ?? Boolean(args.bundle_id);
 
   async function setup_simulator_certificate(args = {}, context = {}) {
+    // Booting devices one by one is slow and unbounded without named targets.
+    if (args.boot_shutdown && !args.device_ids?.length) throw Object.assign(new Error('boot_shutdown=true requires explicit device_ids.'), {
+      code: 'DEVICE_IDS_REQUIRED', retryable: false, recovery: ['Pass the UDIDs to boot in device_ids, or omit boot_shutdown.'],
+    });
     const restart_apps = restartAppsDefault(args);
     if (restart_apps) await guardGlobal(args, context);
     const devices = args.device_ids ?? await claimedDevices(context);
@@ -784,18 +951,25 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       boot_shutdown: args.boot_shutdown ?? false,
       restart_apps,
       bundle_id: args.bundle_id,
+      signal: context.signal,
     });
   }
 
-  async function setup_xcode_preview_certificate(args = {}) {
+  async function setup_xcode_preview_certificate(args = {}, context = {}) {
+    // Same guard as setup_simulator_certificate: never boot every preview device.
+    if (args.boot_shutdown && !args.device_ids?.length) throw Object.assign(new Error('boot_shutdown=true requires explicit device_ids.'), {
+      code: 'DEVICE_IDS_REQUIRED', retryable: false, recovery: ['Pass the UDIDs to boot in device_ids, or omit boot_shutdown.'],
+    });
     return setupXcodePreviewCertificate({
       cert_path: await activeCaCertificate(),
       scope: args.scope ?? 'booted',
+      device_ids: args.device_ids?.length ? args.device_ids : undefined,
       preview_device_set: args.preview_device_set,
       developer_dir: args.developer_dir,
       boot_shutdown: args.boot_shutdown ?? false,
       restart_apps: restartAppsDefault(args),
       bundle_id: args.bundle_id,
+      signal: context.signal,
     });
   }
 
@@ -858,8 +1032,12 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   async function diagnose_ios_capture(args = {}) {
     const [certificate, state] = await Promise.all([get_certificate_status(args), readState()]);
-    const actualPac = state?.network_service ? await getAutoProxyState(state.network_service) : null;
+    const actualPac = state?.network_service ? await getAutoProxyState(state.network_service, run) : null;
     const gateway = appGateway?.status() ?? null;
+    // During app capture only the selected app's flows on its Simulator count.
+    const capturedFlows = appScope?.mode === 'app'
+      ? [...engine.flows.values()].filter(flow => flow.attribution === 'app' && flow.device_udid === appScope.device_id).length
+      : engine.flows.size;
     const checks = {
       proxy_running: engine.isRunning(),
       recording: engine.recording,
@@ -870,7 +1048,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       app_capture_coverage_degraded: gateway?.coverage_degraded ?? false,
       simulator_tooling_ready: certificate.xcode?.ok ?? false,
       booted_simulators: certificate.booted_simulators?.length ?? 0,
-      captured_flows: engine.flows.size,
+      captured_flows: capturedFlows,
     };
     const diagnostics = engine.diagnostics.slice(-30);
     const tlsFailures = diagnostics.filter((item) => item.kind === 'tls-client-error');
@@ -880,15 +1058,31 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (!checks.proxy_running) findings.push(finding('PROXY_NOT_RUNNING', 'Start capture before diagnosing an iOS client.', 'error'));
     if (!checks.recording) findings.push(finding('RECORDING_PAUSED', 'Proxying is active but flows are not being recorded.', 'warning'));
     if (!checks.routing_active) findings.push(finding('ROUTING_INACTIVE', 'Automatic PAC routing is not active. Confirm the Simulator/device proxy configuration.', 'warning'));
+    if (!checks.routing_active && state?.pac_url && actualPac && !actualPac.unreadable && !actualPac.enabled && actualPac.url === state.pac_url) {
+      findings.push(finding('PAC_URL_LEFTOVER', 'macOS keeps the last PAC URL after it is switched off. It is inactive; nothing to fix.', 'info'));
+    }
     if (checks.host_ca_required && !checks.host_ca_trusted) findings.push(finding('HOST_CA_UNTRUSTED', 'The proxy CA is not trusted in the current macOS login keychain.', 'warning'));
     if (checks.app_capture_coverage_degraded) findings.push(finding('APP_ATTRIBUTION_DEGRADED',
-      'Some socket owners could not be verified and passed through without capture. Inspect attribution reasons; zero persistence drops does not establish complete app coverage.', 'warning', gateway.attribution));
+      'Some socket owners could not be verified and passed through without capture. Inspect attribution reasons; zero persistence drops does not establish complete app coverage. Web content shown by an app (Safari, WKWebView) loads through WebKit\'s networking process and shows up as unattributed connections; use set_proxy_routing for web content.', 'warning', gateway.attribution));
+    // On a real Simulator WebKit's sockets usually have no visible owner, so
+    // for Safari any unattributed connection is reported as web content too.
+    const webkitCount = gateway?.attribution?.webkit_networking_count ?? 0;
+    const safariUnknown = appScope?.bundle_id === SAFARI_BUNDLE_ID ? gateway?.connections?.unknown ?? 0 : 0;
+    if (appScope?.mode === 'app' && (webkitCount > 0 || safariUnknown > 0)) findings.push(finding('WEB_CONTENT_NOT_ATTRIBUTED',
+      'Web content (Safari, web views) loads through WebKit\'s networking process, which app-only capture cannot attribute, so its connections passed through uninspected. Use domain capture (set_proxy_routing) for web content.', 'warning',
+      { count: webkitCount, ...(safariUnknown ? { unattributed_connections: safariUnknown } : {}) }));
     if (!checks.simulator_tooling_ready) findings.push(finding(certificate.xcode?.code ?? 'SIMULATOR_TOOLING_UNAVAILABLE', certificate.xcode?.recovery ?? 'Select a full Xcode installation with Command Line Tools.', 'error'));
     if (checks.simulator_tooling_ready && checks.booted_simulators === 0) findings.push(finding('NO_BOOTED_SIMULATOR', 'Boot the target Simulator, then run setup_simulator_certificate.', 'warning'));
     if (tlsFailures.length) findings.push(finding('TLS_HANDSHAKE_FAILURE', 'The client reached the proxy but TLS failed. Check CA trust first, then certificate pinning or a custom trust evaluator.', 'error', { count: tlsFailures.length }));
     if (passthroughs.length) findings.push(finding('TLS_PASSTHROUGH_ACTIVE', 'Some TLS connections were intentionally passed through without decryption.', 'info', { count: passthroughs.length }));
-    if (checks.proxy_running && checks.recording && engine.flows.size === 0 && tlsFailures.length === 0) {
+    if (checks.proxy_running && checks.recording && capturedFlows === 0 && tlsFailures.length === 0) {
       findings.push(finding('NO_REQUEST_OBSERVED', 'No request reached the proxy. Check URLSession cache, localhost bypass, VPN, Flutter/custom proxy behavior, or URLSessionWebSocketTask SOCKS routing.', 'warning'));
+    }
+    const ipFamily = args.hostname ? (await import('node:net')).isIP(args.hostname.replace(/^\[(.*)\]$/, '$1')) : 0;
+    if (ipFamily === 4) {
+      findings.push(finding('IP_LITERAL_HOST_NOT_INTERCEPTABLE', `${args.hostname} is an IP address. TLS interception of IP-literal hosts is not supported, so HTTPS to this host is tunnelled without decryption and recorded as a passthrough flow (reason ip_literal_unsupported) with no request details. CA trust is not the cause; use a hostname to inspect this traffic.`, 'warning', { reason: 'ip_literal_unsupported', tls: 'passthrough' }));
+    } else if (ipFamily === 6) {
+      findings.push(finding('IP_LITERAL_HOST_NOT_INTERCEPTABLE', `${args.hostname} is an IPv6 address. TLS interception of IP-literal hosts is not supported (reason ip_literal_unsupported), and IPv6 literals cannot be tunnelled: the proxy presents a certificate for localhost, so HTTPS to this host fails even when the CA is trusted. CA trust is not the cause; use a hostname.`, 'warning', { reason: 'ip_literal_unsupported', tls: 'intercepted' }));
     }
     if (args.hostname && engine.tlsPassthrough.some((value) => hostnameMatches(value, args.hostname))) {
       findings.push(finding('HOSTNAME_PASSTHROUGH', `${args.hostname} is configured for TLS passthrough.`, 'warning'));
@@ -942,7 +1136,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       ? { removed: false, skipped: true }
       : await removeHostCertificate(CA_CERT);
     const rotation = await rotateCA({ archivePrivateKey: args.archive_private_key === true });
+    // Reset the pair together: a custom key left behind no longer matches.
     engine.caCertPath = CA_CERT;
+    engine.caKeyPath = path.join(CA_DIR, 'key.pem');
     return {
       ...rotation,
       old_host_trust: hostRemoval,
@@ -956,6 +1152,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   async function restart_sim_apps_tool(args = {}, context = {}) {
     await guardGlobal(args, context);
+    if (!args.udid && !args.bundle_id && args.all !== true) throw Object.assign(new Error('restart_sim_apps needs a udid or bundle_id, or all: true to restart every running app on your claimed (or every booted) Simulator.'), {
+      code: 'RESTART_TARGET_REQUIRED', retryable: false,
+      recovery: ['Pass bundle_id for the app under test, udid for one Simulator, or all: true to restart everything deliberately.'],
+    });
     return restartForCaller(args, context);
   }
 
@@ -984,7 +1184,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return {
       running: engine.isRunning(),
       clients: clientsStatus(context),
-      capture_lease: captureLease.status(state),
+      capture_lease: captureLease.status(state, context),
       active_session_id: engine.sessionId,
       connection_attempt_timeout_ms: activeConnectionAttemptTimeout(),
       port: appGateway?.port ?? engine.port,
@@ -1024,6 +1224,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       simulator_watcher: simWatchStop ? 'running' : 'stopped',
       recent_simulator_events: simWatcherEvents.slice(-10),
       breakpoints: engine.breakpoints.getStatus(),
+      recent_operations: recentOperations.get(owner(context).client_id) ?? [],
       storage,
       capture_storage_policy: engine.captureBodyMode,
       persistence_queue_depth: engine.flowPersistence.size,
@@ -1102,7 +1303,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   }
 
   async function toggle_recording(args = {}, context = {}) {
-    await guardGlobal(args, context);
+    await guardGlobal(args, context, { appCapture: true });
     return engine.setRecording(args.enabled == null ? !engine.recording : args.enabled);
   }
 
@@ -1131,7 +1332,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   async function removeScopedEvidence(args, context, { clear = false } = {}) {
     const sessionId = args.session_id ?? engine.sessionId;
-    const scope = await resolveScope(context, args.scope);
+    let scope = await resolveScope(context, args.scope);
+    // A scoped clear or purge deletes only app-capture flows the caller owns, not joined or shared ones.
+    if (scope.mode === 'mine') scope = ownedAppScope(scope);
     if (scope.mode === 'all') await requireSharedConfirmation(args, context, sessionId);
     await Promise.allSettled([...(engine.flowPersistence?.values() ?? [])]);
     const count = await engine.sessionStore.countScopedFlows({ sessionId, scope });
@@ -1151,6 +1354,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       ...result, removed_count: result.purged, kept_other_clients_count: count.hidden, websocket_connections_cleared };
   }
 
+  const ownedAppScope = scope => ({ ...scope, app_owned_only: true,
+    predicate: item => item.attribution === 'app' ? item.owner_client === scope.client_id || scope.taskGranted(item) : scope.predicate(item) });
   async function clear_session(args = {}, context = {}) {
     return removeScopedEvidence(args, context, { clear: true });
   }
@@ -1183,8 +1388,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   async function update_capture_session(args = {}, context = {}) {
     const sessionId = args.session_id ?? engine.sessionId;
-    const mine = await resolveScope(context, 'mine');
-    const counts = await engine.sessionStore.countScopedFlows({ sessionId, scope: { ...mine, devices: [], domains: [] } });
+    // Only flows the caller owns skip the confirmation; joined and shared app flows do not.
+    const mine = { ...await resolveScope(context, 'mine'), devices: [], domains: [], app_owned_only: true };
+    const counts = await engine.sessionStore.countScopedFlows({ sessionId, scope: mine });
     if (args.retention && counts.hidden > 0) {
       if (args.scope !== 'all') throw Object.assign(new Error('Shared retention requires scope: all and confirm_shared: true.'), { code: 'CONFIRM_SHARED_REQUIRED', details: { removed_count: counts.total, kept_other_clients_count: counts.hidden }, recovery: 'Pass scope: all and confirm_shared: true.' });
       await requireSharedConfirmation(args, context, sessionId);
@@ -1198,7 +1404,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     });
     if (sessionId === engine.sessionId) engine.forgetPurgedFlows(result.retention?.removed_flow_ids ?? []);
     await Promise.all((result.retention?.removed_flow_ids ?? []).map((id) => deleteFlowBodies(id)));
-    return { status: 'updated', ...result, removed_count: result.retention?.removed_flow_ids?.length ?? 0, kept_other_clients_count: args.retention ? (await engine.sessionStore.countScopedFlows({ sessionId, scope: { ...mine, devices: [], domains: [] } })).hidden : counts.hidden };
+    return { status: 'updated', ...result, removed_count: result.retention?.removed_flow_ids?.length ?? 0, kept_other_clients_count: args.retention ? (await engine.sessionStore.countScopedFlows({ sessionId, scope: mine })).hidden : counts.hidden };
   }
 
   async function export_capture_session(args = {}, context = {}) {
@@ -1289,6 +1495,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return flows;
   }
 
+  // Same encoding as the session store's sequence cursors.
+  const flowCursor = (sessionId, sequence) => Buffer.from(JSON.stringify({ v: 1, s: sessionId, q: sequence })).toString('base64url');
   async function wait_for_flow(args = {}, context = {}) {
     const scope = await resolveScope(context, args.scope);
     let hidden = 0;
@@ -1296,7 +1504,22 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     const deadline = Date.now() + timeoutMs;
     let cursor = args.cursor ?? null;
     let sinceFlowId = args.since_flow_id ?? null;
-    if (!cursor && !sinceFlowId && !args.include_existing) sinceFlowId = engine.flowOrder.at(-1) ?? null;
+    if (!cursor && !sinceFlowId && !args.include_existing) {
+      // "From now": anchor after every flow recorded so far, once its save has
+      // finished, at the end of the session being read (it may not be active).
+      const sessionId = args.session_id ?? engine.sessionId;
+      if (sessionId === engine.sessionId) await Promise.allSettled([...(engine.flowPersistence?.values() ?? [])]);
+      const session = await engine.sessionStore.getSession(sessionId);
+      if (session) cursor = flowCursor(session.id, Math.max(0, session.next_sequence - 1));
+    }
+    // A status filter cannot match a flow whose response has not arrived. Such
+    // flows are fetched without the status filter, rechecked on every poll and
+    // kept ahead of the timed-out cursor, so a late response is not skipped.
+    const statusFiltered = args.status_filter != null || args.status_min != null || args.status_max != null;
+    const filters = statusFiltered ? { ...args, status_filter: undefined, status_min: undefined, status_max: undefined } : args;
+    const awaitingResponse = new Map();
+    const matches = item => matchHost(item, args) && matchUrl(item, args) && matchMethod(item, args) && matchStatus(item, args);
+    let lastPage = null;
     do {
       throwIfAborted(context.signal);
       const page = await scopedPage({
@@ -1304,27 +1527,37 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
         cursor,
         since_flow_id: cursor ? undefined : sinceFlowId,
         limit: Math.min(args.limit ?? 100, 1000),
-        filters: args,
+        filters,
       }, scope);
       hidden = page.hidden_count;
-      const flow = page.flows.find((item) =>
-        matchHost(item, args) && matchUrl(item, args) && matchMethod(item, args) && matchStatus(item, args));
+      const rechecked = [];
+      for (const id of awaitingResponse.keys()) {
+        const item = await engine.sessionStore.getFlow({ sessionId: page.session.id, flowId: id });
+        if (!item?.response || !scope.predicate(item)) { if (!item) awaitingResponse.delete(id); continue; }
+        awaitingResponse.delete(id); rechecked.push(item);
+      }
+      if (statusFiltered) for (const item of page.flows) if (!item.response && !passthroughFlow(item) && awaitingResponse.size < 100 && matchHost(item, args) && matchUrl(item, args) && matchMethod(item, args)) awaitingResponse.set(item.id, item.sequence);
+      const flow = rechecked.find(matches) ?? page.flows.find(matches);
+      // Resume from the matched flow, or from the last flow examined, so
+      // flows recorded between calls (or after a match) are never skipped.
       if (flow) return {
         ...scopeMeta(scope, hidden), matched: true,
         flow: flowSummary(flow, { includeSensitive: requireSensitiveAccess(args.include_sensitive ?? false) }),
-        next_cursor: page.next_cursor,
+        next_cursor: flowCursor(page.session.id, flow.sequence),
         snapshot_id: page.snapshot_id,
       };
-      if (page.next_cursor) {
-        cursor = page.next_cursor;
-        sinceFlowId = null;
-      } else if (page.flows.length) {
-        cursor = null;
-        sinceFlowId = page.flows.at(-1).id;
-      }
+      lastPage = page;
+      if (page.next_cursor) cursor = page.next_cursor;
+      else if (page.flows.length) cursor = flowCursor(page.session.id, page.flows.at(-1).sequence);
+      if (cursor) sinceFlowId = null;
       if (Date.now() >= deadline) break;
       await abortableDelay(Math.min(250, Math.max(10, deadline - Date.now())), context.signal);
     } while (Date.now() < deadline);
+    if (!cursor && lastPage?.session) {
+      const since = sinceFlowId ? await engine.sessionStore.getFlow({ sessionId: lastPage.session.id, flowId: sinceFlowId }) : null;
+      if (since || !sinceFlowId) cursor = flowCursor(lastPage.session.id, since?.sequence ?? 0);
+    }
+    if (awaitingResponse.size && lastPage?.session) cursor = flowCursor(lastPage.session.id, Math.min(...awaitingResponse.values()) - 1);
     return { ...scopeMeta(scope, hidden), matched: false, timed_out: true, timeout_ms: timeoutMs, next_cursor: cursor };
   }
 
@@ -1727,19 +1960,19 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return { status: 'registered', rule };
   }
 
-  async function list_pending_breakpoints(args = {}) {
+  async function list_pending_breakpoints(args = {}, context = {}) {
     const includeSensitive = requireSensitiveAccess(args.include_sensitive ?? false);
-    return {
-      breakpoints: engine.breakpoints.listPending({
-        ruleId: args.rule_id,
-        direction: args.direction,
-        includeSensitive,
-      }),
-      status: engine.breakpoints.getStatus(),
-    };
+    const { scope, visible, view } = await breakpointScope(context, args.scope);
+    const all = engine.breakpoints.listPending({
+      ruleId: args.rule_id,
+      direction: args.direction,
+      includeSensitive,
+    });
+    const breakpoints = all.filter(visible).map(view);
+    return { breakpoints, status: engine.breakpoints.getStatus(), ...scopeMeta(scope, all.length - breakpoints.length) };
   }
 
-  async function get_pending_breakpoint(args = {}) {
+  async function get_pending_breakpoint(args = {}, context = {}) {
     const includeSensitive = requireSensitiveAccess(args.include_sensitive ?? false);
     const breakpoint = engine.breakpoints.getPending(args.breakpoint_id, { includeSensitive });
     if (!breakpoint) {
@@ -1748,7 +1981,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       error.recovery = ['Call list_pending_breakpoints to get an active breakpoint ID.'];
       throw error;
     }
-    return { breakpoint };
+    // Lookup by ID never hides another agent's pause: any agent may resolve it.
+    return { breakpoint: (await breakpointScope(context, 'all')).view(breakpoint) };
   }
 
   async function resolve_breakpoint(args = {}) {
@@ -1768,20 +2002,30 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return { status: 'cancelled', outcome };
   }
 
-  async function get_breakpoint_history(args = {}) {
-    return {
-      history: engine.breakpoints.getHistory({
-        limit: args.limit,
-        ruleId: args.rule_id,
-        direction: args.direction,
-        outcome: args.outcome,
-      }),
-    };
+  async function get_breakpoint_history(args = {}, context = {}) {
+    const filters = { ruleId: args.rule_id, direction: args.direction, outcome: args.outcome };
+    // Validate limit, then read the full filtered list so limit applies after scoping.
+    if (args.limit !== undefined) engine.breakpoints.getHistory({ ...filters, limit: args.limit });
+    const { scope, visible, view } = await breakpointScope(context, args.scope);
+    const all = engine.breakpoints.getHistory({ ...filters, limit: engine.breakpoints.maxHistory });
+    const history = all.filter(visible);
+    const limit = args.limit ?? 100;
+    // status is global, as in list_pending_breakpoints (and required by the output schema).
+    return { history: (limit === 0 ? [] : history.slice(-limit)).map(view), status: engine.breakpoints.getStatus(),
+      ...scopeMeta(scope, all.length - history.length) };
   }
 
   function publicRule(rule, context) {
     const mine = !!rule.owner && owned(rule.owner, context);
     return { ...rule, owner: mine ? rule.owner : rule.owner ? { mine: false } : null, mine };
+  }
+
+  // Breakpoint reads follow the flow-read default scope. Unowned (legacy or
+  // wizard) pauses are shared; a peer's client id is replaced by mine: false.
+  async function breakpointScope(context, requested) {
+    const scope = await resolveScope(context, requested);
+    const visible = entry => scope.mode === 'all' || !entry.owner || owned(entry.owner, context);
+    return { scope, visible, view: entry => publicRule(entry, context) };
   }
 
   async function assertRuleOwner(rule, args, context) {
@@ -2423,8 +2667,18 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       else await reverseProxies.remove(resource.id);
       removed.push({ kind: resource.kind, id: resource.id });
     }
+    // End an app capture this task started once no other live participant uses it.
+    // A legacy client that joined is still using it; a failed stop still releases the lease.
+    const me = owner(context).client_id;
+    let app_capture_stopped = false, app_capture_error = null, routing_cleanup_error = null;
+    if (!args.keep_resources && isAppOwner(context, lease.task_id) && appOwner.task_id === lease.task_id && !appLegacyParticipant
+      && ![...appParticipants].some(id => id !== me && clientRegistry?.isAlive(id))) {
+      try { ({ stopped: app_capture_stopped, routing_cleanup_error = null } = await endAppCapture({ context })); }
+      catch (error) { app_capture_error = { message: error?.message ?? String(error), code: error?.code ?? null }; }
+    }
     const lease_status = await captureLease.finish(lease.lease_id, retained, context);
-    return { kept: retained, orphaned: lease_status.orphaned_resources, lease_status, status: 'finished', task_id: lease.task_id, removed, retained, lease_released: true,
+    return { app_capture_stopped, ...(app_capture_error ? { app_capture_error } : {}),
+      ...(routing_cleanup_error ? { routing_cleanup_error, warnings: [routingCleanupWarning(routing_cleanup_error)] } : {}), kept: retained, orphaned: lease_status.orphaned_resources, lease_status, status: 'finished', task_id: lease.task_id, removed, retained, lease_released: true,
       capture_continues: engine.isRunning(), evidence_preserved: true, stored_rules_updated: storedChanged,
       next_actions: retained.length ? ['Retained resources were explicitly kept or changed since this task owned them. Inspect before removing them.'] : [] };
   }
@@ -2649,8 +2903,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (!preflight.ok) return { status: 'unavailable', preflight };
     simWatchStop = watchSimulators({
       interval: args.interval ?? 5000,
-      certPath: caCert,
+      // Read on every tick, so a rotated or changed CA reaches booted Simulators.
+      certPath: () => engine.caCertPath ?? caCert,
       developer_dir: preflight.developer_dir,
+      preflight,
       onResult: async (result) => {
         simWatcherEvents.push({ ...result, timestamp: new Date().toISOString() });
         if (simWatcherEvents.length > 50) simWatcherEvents.splice(0, simWatcherEvents.length - 50);
@@ -2665,8 +2921,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
 
   const tools = {
     // lifecycle
-    start_proxy, start_app_capture, list_simulator_apps,
-    stop_proxy: async (args = {}, context = {}) => { await guardGlobal(args, context); return stop_proxy(args); }, set_proxy_routing, clear_proxy_routing,
+    start_proxy, start_app_capture, stop_app_capture, list_simulator_apps,
+    stop_proxy: async (args = {}, context = {}) => { await guardGlobal(args, context, { appCapture: true }); return stop_proxy(args); }, set_proxy_routing, clear_proxy_routing,
     start_operator_ui, stop_operator_ui, get_operator_ui_status,
     trust_ca_on_simulators: trust_ca_on_simulators_tool,
     setup_simulator_certificate, setup_xcode_preview_certificate,
@@ -2802,6 +3058,30 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       const result = resourceMutation.then(() => mutateResource(args, context));
       resourceMutation = result.catch(() => {});
       return result;
+    };
+  }
+  // Last results of the long serial tools, per caller, so an agent whose call
+  // timed out or was cancelled can tell "finished later" from "failed".
+  // client_id -> last 8 results, shown only to that caller (get_proxy_status).
+  const recentOperations = new Map();
+  for (const name of ['start_app_capture', 'stop_app_capture', 'setup_simulator_certificate', 'trust_ca_on_simulators',
+    'setup_xcode_preview_certificate', 'restart_sim_apps', 'set_proxy_routing', 'start_proxy', 'stop_proxy']) {
+    const fn = tools[name];
+    tools[name] = async (args = {}, context = {}) => {
+      const started_at = new Date(now()).toISOString();
+      const record = (ok, error_code, summary) => {
+        const id = owner(context).client_id;
+        const list = [...(recentOperations.get(id) ?? []), { tool: name, started_at, finished_at: new Date(now()).toISOString(),
+          ok, error_code, summary: String(summary ?? '').slice(0, 200) }].slice(-8);
+        recentOperations.delete(id);
+        recentOperations.set(id, list);
+        if (recentOperations.size > 64) recentOperations.delete(recentOperations.keys().next().value);
+      };
+      try {
+        const result = await fn(args, context);
+        record(true, null, typeof result?.status === 'string' ? result.status : 'completed');
+        return result;
+      } catch (error) { record(false, error?.code ?? 'TOOL_FAILED', error?.message ?? error); throw error; }
     };
   }
   // The daemon must still release sockets/routing on SIGTERM while a task
@@ -2975,6 +3255,7 @@ function harTiming(flow) {
     : [send, wait, receive].every((value) => value >= 0) ? send + wait + receive : 0;
   return { send, wait, receive, total };
 }
+
 
 function flowDurationMs(flow) {
   const { total } = harTiming(flow);

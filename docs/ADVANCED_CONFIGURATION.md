@@ -48,8 +48,9 @@ proxyfan                         run the thin shared-daemon stdio bridge
 proxyfan --in-process            run the explicit single-client development engine
 proxyfan --daemon [options]     run the persistent daemon in foreground
 proxyfan install [options]      install or reload the user LaunchAgent
-proxyfan uninstall [--keep-ca]  unload and remove this CA trust
-proxyfan status                 inspect daemon and handshake state
+proxyfan uninstall [flags]      remove the service, the client entries init added and the CA trust
+                                (--keep-ca, --keep-clients, --purge-runtime, --force)
+proxyfan status                 inspect daemon, handshake and install health; exit 1 when unhealthy
 proxyfan doctor                 diagnose and recover verified stale state
 ```
 

@@ -1,3 +1,4 @@
+import { rejectEmptyPacUrl } from './fixtures/networksetup-errors.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -40,7 +41,7 @@ function fakeNetwork(initial = { enabled: false, url: '' }) {
       if (command === '-getautoproxyurl') return { stdout: `URL: ${actual.url}\nEnabled: ${actual.enabled ? 'Yes' : 'No'}\n` };
       if (command === '-getwebproxy' || command === '-getsecurewebproxy') return { stdout: 'Enabled: No\n' };
       changes.push({ command, service, value });
-      if (command === '-setautoproxyurl') actual.url = value;
+      if (command === '-setautoproxyurl') { rejectEmptyPacUrl(command, value); actual.url = value; }
       if (command === '-setautoproxystate') {
         if (failEnable && value === 'on') throw new Error('injected enable failure');
         actual.enabled = value === 'on';
@@ -74,7 +75,8 @@ test('a routing lease restores the previous configuration without stopping captu
     durationSeconds: 1, run: net.run, select: async () => 'Ethernet' });
   assert.equal(net.actual().enabled, true);
   await new Promise((resolve) => setTimeout(resolve, 1100));
-  assert.deepEqual(net.actual(), { enabled: false, url: '' });
+  // macOS cannot clear a PAC URL: the flag is off and our URL is left inactive.
+  assert.deepEqual(net.actual(), { enabled: false, url: (await readState()).pac_url });
   assert.equal((await readState()).routing_active, false);
 });
 

@@ -70,3 +70,21 @@ export async function publishDaemonRuntime(directory) {
   } finally { await fs.rm(temporary, { force: true }); }
   return path.join(current, 'src/server.mjs');
 }
+
+// A manager-independent Node for the service and bridges: plists and client
+// entries name this link, and init --upgrade re-points it at the installing Node.
+export function nodeLinkPath(stateDir = STATE_DIR) { return path.join(stateDir, 'bin/node'); }
+
+export async function publishNodeLink(nodeBin, stateDir = STATE_DIR) {
+  if (!path.isAbsolute(nodeBin)) throw new Error(`Node path must be absolute: ${nodeBin}`);
+  const link = nodeLinkPath(stateDir);
+  await fs.mkdir(path.dirname(link), { recursive: true, mode: 0o700 });
+  const existing = await fs.lstat(link).catch((error) => { if (error.code !== 'ENOENT') throw error; return null; });
+  if (existing && !existing.isSymbolicLink()) throw new Error(`Refusing to replace unmanaged Node path: ${link}`);
+  const temporary = `${link}.${randomUUID()}.tmp`;
+  try {
+    await fs.symlink(nodeBin, temporary);
+    await fs.rename(temporary, link);
+  } finally { await fs.rm(temporary, { force: true }); }
+  return link;
+}

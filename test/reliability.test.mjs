@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import * as mockttp from 'mockttp';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { scaled } from '../scripts/lib/test-timing.mjs';
 
 process.env.PROXYFAN_HOME = await fs.mkdtemp(path.join(os.tmpdir(), 'proxy-reliability-'));
 const { ProxyEngine, ensureCA, validateCA } = await import('../src/lib/proxy.mjs');
@@ -21,7 +22,7 @@ const { plistXml, waitForDaemonReady } = await import('../src/lib/launchagent.mj
 const { makeTools } = await import('../src/lib/tools.mjs');
 const execFileP = promisify(execFile);
 
-async function eventually(check, timeout = 5000) {
+async function eventually(check, timeout = scaled(5000)) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) { if (await check()) return; await new Promise((r) => setTimeout(r, 20)); }
   assert.fail('Condition did not become true before deadline');
@@ -190,7 +191,7 @@ test('LaunchAgent specifies state, working directory, restart policy and verifie
 
 test('invalid CLI flags fail promptly instead of entering stdio or truncating numbers', async () => {
   for (const args of [['--bogus'], ['instal'], ['--proxy-port', '8080oops'], ['--domains'], ['--daemon', 'status']]) {
-    await assert.rejects(execFileP(process.execPath, ['src/server.mjs', ...args], { timeout: 3000, cwd: path.resolve(import.meta.dirname, '..') }), (error) => error.code === 1 && !error.killed);
+    await assert.rejects(execFileP(process.execPath, ['src/server.mjs', ...args], { timeout: scaled(3000), cwd: path.resolve(import.meta.dirname, '..') }), (error) => error.code === 1 && !error.killed);
   }
 });
 

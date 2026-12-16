@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPacText } from '../src/lib/pac.mjs';
+import { buildPacText, getAutoProxyState, setAutoProxyOff } from '../src/lib/pac.mjs';
 
 test('PAC routes configured domains and always bypasses loopback', () => {
   const pac = buildPacText(['*.example.com', 'api.test'], '127.0.0.1', 8080);
@@ -15,3 +15,16 @@ test('PAC string-escapes untrusted domain input', () => {
   assert.match(pac, /x\\"\); return \\"DIRECT/);
 });
 
+
+test('auto-proxy state is parsed from real networksetup output', async () => {
+  const parse = stdout => getAutoProxyState('Wi-Fi', async () => ({ stdout }));
+  assert.deepEqual(await parse('URL: (null)\nEnabled: No\n'), { enabled: false, url: '' });
+  assert.deepEqual(await parse('URL: http://127.0.0.1:8081/proxy.pac\nEnabled: No\n'), { enabled: false, url: 'http://127.0.0.1:8081/proxy.pac' });
+  assert.deepEqual(await parse('URL: http://corp.example/proxy.pac\nEnabled: Yes\n'), { enabled: true, url: 'http://corp.example/proxy.pac' });
+});
+
+test('setAutoProxyOff only turns the flag off: macOS refuses an empty URL', async () => {
+  const calls = [];
+  await setAutoProxyOff('Fake', async (_file, args) => { calls.push(args); return { stdout: '' }; });
+  assert.deepEqual(calls, [['-setautoproxystate', 'Fake', 'off']]);
+});

@@ -74,3 +74,15 @@ test('renewal leaves expired client claims expired', async (t) => {
   await claims.renewClaimsForClient('a', { now: 3000 });
   assert.equal((await claims.listClaims({ now: 3000 })).length, 1);
 });
+
+test('reassignClaims moves only the task\'s claims and never duplicates a claim the new client holds', async (t) => {
+  const { claims } = await store(t);
+  await claims.upsertClaim({ client_id: 'old', task_id: 't1', domains: ['a.test'], durationSeconds: 60 });
+  await claims.upsertClaim({ client_id: 'old', task_id: 't2', domains: ['b.test'], durationSeconds: 60 });
+  const moved = await claims.reassignClaims({ from_client_id: 'old', to_client_id: 'new', task_id: 't1' });
+  assert.deepEqual(moved.map(c => [c.client_id, c.task_id]), [['new', 't1']]);
+  assert.deepEqual((await claims.listClaims()).map(c => [c.client_id, c.task_id]).sort(), [['new', 't1'], ['old', 't2']]);
+  await claims.upsertClaim({ client_id: 'new', task_id: 't2', domains: ['c.test'], durationSeconds: 60 });
+  assert.deepEqual(await claims.reassignClaims({ from_client_id: 'old', to_client_id: 'new', task_id: 't2' }), []);
+  assert.equal((await claims.listClaims()).filter(c => c.client_id === 'new' && c.task_id === 't2').length, 1);
+});

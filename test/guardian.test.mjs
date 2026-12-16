@@ -94,6 +94,20 @@ test('guardian termination spans ticks, writes intent first and waits 25 seconds
   assert.equal(f.events.at(-1).details.exit_wait_ms, 26000);
 });
 
+test('guardian restarts the SIGTERM grace after a Mac sleep', async () => {
+  const f = fixture({ sleepGapMs: 30000 });
+  await f.tick(); f.time(30000);
+  assert.equal((await f.tick()).action, 'restart_requested');
+  const woke = 30000 + 10 * 60 * 1000;
+  f.time(woke); assert.equal((await f.tick()).action, 'waiting_for_exit', 'no SIGKILL on the first tick after wake');
+  assert.deepEqual(f.signals, [[123, 'SIGTERM']]);
+  f.time(woke + 24999); assert.equal((await f.tick()).action, 'waiting_for_exit');
+  f.time(woke + 25000); assert.equal((await f.tick()).action, 'kill_requested');
+  assert.deepEqual(f.signals, [[123, 'SIGTERM'], [123, 'SIGKILL']]);
+  assert.equal(f.events.at(-1).event, 'killed_unresponsive_owner');
+  assert.equal(f.events.at(-1).details.exit_wait_ms, woke + 25000 - 30000, 'measured from the original SIGTERM');
+});
+
 test('guardian retries ps timeouts with scaled budgets and rate-limited step events', async () => {
   let timeout, failing = true;
   const f = fixture({ run: async (_file, _args, options) => {

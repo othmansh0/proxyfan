@@ -26,7 +26,7 @@ const READ_ONLY_TOOL_NAMES = new Set(MCP_TOOLS.filter((tool) => tool.annotations
 export const SERIAL_TOOL_NAMES = new Set([
   'acquire_capture_lease', 'release_capture_lease', 'finish_capture_task', 'toggle_recording', 'import_har', 'restart_sim_apps',
   'start_proxy', 'stop_proxy', 'set_proxy_routing', 'clear_proxy_routing',
-  'start_app_capture',
+  'start_app_capture', 'stop_app_capture',
   'setup_host_certificate', 'remove_host_certificate', 'setup_simulator_certificate',
   'rotate_certificate_authority',
   'setup_xcode_preview_certificate', 'trust_ca_on_simulators',
@@ -52,6 +52,35 @@ export function rpcTimeoutFor(tool, args = {}) {
   return MCP_TOOLS.find((item) => item.name === tool)?.longRunning ? 300_000 : 30_000;
 }
 
+// A serial tool may wait this long behind other agents' serial tools before it
+// starts; its own deadline (rpcTimeoutFor) only starts when it runs.
+export const QUEUE_WAIT_MS = 330_000;
+// The bridge outwaits the daemon's queue limit and deadline, so the daemon's
+// own answer (with started / completion_unknown) always arrives first.
+export function rpcClientTimeoutFor(tool, args = {}) {
+  return rpcTimeoutFor(tool, args ?? {}) + (SERIAL_TOOL_NAMES.has(tool) ? QUEUE_WAIT_MS : 0) + 5_000;
+}
+
+// Where an agent checks whether a mutation that may have run took effect.
+export const COMPLETION_CHECK = Object.freeze({
+  start_app_capture: 'get_proxy_status (app_capture)', stop_app_capture: 'get_proxy_status (app_capture)',
+  set_proxy_routing: 'get_proxy_status (routing)', clear_proxy_routing: 'get_proxy_status (routing)',
+  setup_simulator_certificate: 'get_certificate_status', trust_ca_on_simulators: 'get_certificate_status',
+  verify_simulator_certificate: 'get_certificate_status', setup_host_certificate: 'get_certificate_status',
+  remove_host_certificate: 'get_certificate_status', rotate_certificate_authority: 'get_certificate_status',
+  setup_xcode_preview_certificate: 'get_certificate_status',
+  create_map_local: 'list_rules', create_map_remote: 'list_rules', create_blacklist: 'list_rules', create_breakpoint: 'list_rules',
+  mock_json_response: 'list_rules', patch_mock_json: 'list_rules', create_network_condition: 'list_rules',
+  create_no_cache_rule: 'list_rules', capture_to_mock: 'list_rules', update_rule: 'list_rules', set_rule_enabled: 'list_rules',
+  set_rule_priority: 'list_rules', reorder_rules: 'list_rules', remove_rule: 'list_rules', clear_rules: 'list_rules', import_rules: 'list_rules',
+  create_capture_session: 'list_capture_sessions', select_capture_session: 'list_capture_sessions',
+  import_capture_session: 'list_capture_sessions', purge_capture_session: 'list_capture_sessions', update_capture_session: 'list_capture_sessions',
+  create_reverse_proxy: 'list_reverse_proxies', remove_reverse_proxy: 'list_reverse_proxies',
+  upsert_transform_plugin: 'list_transform_plugins', remove_transform_plugin: 'list_transform_plugins',
+  set_transform_plugin_enabled: 'list_transform_plugins',
+  compose_request: 'get_flows', repeat_flow: 'get_flows', edit_and_repeat_flow: 'get_flows',
+});
+
 export class ControlServer {
   constructor({
     port = DEFAULT_CONTROL_PORT,
@@ -62,6 +91,7 @@ export class ControlServer {
     maxLongConcurrentRequests = 16,
     rateLimit = DEFAULT_RATE_LIMIT,
     rateWindowMs = DEFAULT_RATE_WINDOW_MS,
+    timeouts = {},
   }) {
     this.port = port;
     this.tools = tools;
@@ -70,6 +100,8 @@ export class ControlServer {
     this.server = null;
     this.token = null;
     this.queue = Promise.resolve();
+    this.rpcTimeoutFor = timeouts.rpcTimeoutFor ?? rpcTimeoutFor;
+    this.queueWaitMs = timeouts.queueWaitMs ?? QUEUE_WAIT_MS;
     this.scopes = new Set(scopes);
     this.maxConcurrentRequests = boundedInteger(maxConcurrentRequests, 1, 256, 'maxConcurrentRequests');
     this.rateLimit = boundedInteger(rateLimit, 1, 100_000, 'rateLimit');
@@ -155,7 +187,7 @@ export class ControlServer {
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       // Headerless pre-rename bridges require the old service marker. New
       // clients identify themselves and accept either generation of daemon.
-      res.end(JSON.stringify({ ok: true, service: req.headers['x-proxyfan-client'] === '1' ? 'proxyfan' : req.headers['x-proxy-mate-client'] === '1' ? 'proxy-mate' : 'proxy-mcp', name: 'proxyfan', pid: process.pid }));
+      res.end(JSON.stringify({ ok: true, service: req.headers['x-proxyfan-client'] === '1' ? 'proxyfan' : req.headers['x-proxy-mate-client'] === '1' ? 'proxy-mate' : 'proxy-mcp', name: 'proxyfan', pid: process.pid, version: SERVER_VERSION }));
       return;
     }
     const clientId = normalizeClientId(req.headers[CLIENT_ID_HEADER] ?? req.headers[PREVIOUS_CLIENT_ID_HEADER]);
@@ -236,17 +268,32 @@ export class ControlServer {
       }
       const { tool } = payload;
       let args = payload.args ?? {};
+      const versions = { daemon_version: SERVER_VERSION,
+        bridge_version: typeof payload.client?.bridge_version === 'string' ? payload.client.bridge_version.slice(0, 32) : null };
       const fn = Object.hasOwn(this.tools, tool) ? this.tools[tool] : null;
       if (typeof fn !== 'function') {
-        res.writeHead(404, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: { code: 'UNKNOWN_TOOL', message: `unknown tool: ${tool}` } }));
+        writeControlError(res, 404, 'UNKNOWN_TOOL', `unknown tool: ${String(tool).slice(0, 128)}`, { details: versions,
+          recovery: ['The daemon is older or newer than this bridge. Run npx --yes proxyfan@latest status; restart the daemon or the MCP client so both run the same version.'] });
         return;
       }
       const definition = MCP_TOOLS.find((item) => item.name === tool);
+      let ignoredWarning = null;
       if (definition) {
+        // z.object strips unknown keys silently; a newer bridge's safety flag
+        // must never be dropped from a mutation without telling the caller.
+        const unknown = Object.keys(args).filter((key) => !Object.hasOwn(definition.inputSchema, key)).slice(0, 16);
+        if (unknown.length && !READ_ONLY_TOOL_NAMES.has(tool)) {
+          writeControlError(res, 400, 'INVALID_ARGUMENTS', `This daemon does not know argument(s) ${unknown.join(', ')} for ${tool}.`, {
+            details: { unknown_arguments: unknown, issues: [], ...versions },
+            recovery: ['Bridge and daemon may run different versions. Run npx --yes proxyfan@latest status; restart the daemon or the MCP client so both run the same version, or retry without these arguments.'] });
+          return;
+        }
+        if (unknown.length) ignoredWarning = `This daemon (${SERVER_VERSION}) ignored unknown argument(s) ${unknown.join(', ')}; bridge and daemon may run different versions.`;
         const parsed = z.object(definition.inputSchema).safeParse(args);
         if (!parsed.success) {
-          writeControlError(res, 400, 'INVALID_ARGUMENTS', 'Arguments do not satisfy the MCP tool schema.');
+          writeControlError(res, 400, 'INVALID_ARGUMENTS', 'Arguments do not satisfy the MCP tool schema.', {
+            details: { issues: parsed.error.issues.slice(0, 8).map((issue) => ({ path: issue.path.join('.'), message: issue.message })), ...versions },
+            recovery: ['Fix the listed arguments and retry. If they look correct, bridge and daemon may run different versions: run npx --yes proxyfan@latest status.'] });
           return;
         }
         args = parsed.data;
@@ -288,7 +335,11 @@ export class ControlServer {
       res.once('close', release);
       const controller = new AbortController();
       this.controllers.add(controller);
-      const deadline = setTimeout(() => controller.abort(Object.assign(new Error('Tool deadline exceeded.'), { code: 'DAEMON_TIMEOUT' })), rpcTimeoutFor(tool, args ?? {}));
+      const serial = SERIAL_TOOL_NAMES.has(tool);
+      // Waiting behind another agent's serial tool is limited separately; the
+      // tool's own deadline starts only when it starts running.
+      let started = false, settled = false, deadline;
+      const queueDeadline = serial ? setTimeout(() => controller.abort(queueTimeoutError(this.queueWaitMs)), this.queueWaitMs) : null;
       try {
         // Serialize only shared-state mutations. Reads, waits, request replay,
         // and breakpoint resolution must remain concurrent: a composed request
@@ -297,18 +348,22 @@ export class ControlServer {
           if (!res.writableEnded) controller.abort(codedCancellation('RPC client disconnected.'));
         });
         const invoke = () => {
+          clearTimeout(queueDeadline);
           if (controller.signal.aborted) throw controller.signal.reason ?? codedCancellation();
+          started = true;
+          deadline = setTimeout(() => controller.abort(Object.assign(new Error('Tool deadline exceeded.'), { code: 'DAEMON_TIMEOUT' })), this.rpcTimeoutFor(tool, args ?? {}));
           this.clientRegistry?.touch({ ...payload.client, client_id: normalizeClientId(payload.client?.client_id) ?? clientId });
           return fn(args ?? {}, { signal: controller.signal,
             client_id: normalizeClientId(payload.client?.client_id) ?? LEGACY_CLIENT_ID,
             task_id: normalizeTaskId(payload.client?.task_id),
             bridge_version: typeof payload.client?.bridge_version === 'string' ? payload.client.bridge_version.slice(0, 32) : null });
         };
-        const operation = SERIAL_TOOL_NAMES.has(tool)
+        const operation = serial
           ? this.queue.then(invoke)
           : Promise.resolve().then(invoke);
-        if (SERIAL_TOOL_NAMES.has(tool)) this.queue = operation.catch(() => {});
-        const result = await Promise.race([
+        if (serial) this.queue = operation.catch(() => {});
+        operation.then(() => { settled = true; }, () => { settled = true; });
+        let result = await Promise.race([
           operation,
           new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })),
         ]);
@@ -317,18 +372,20 @@ export class ControlServer {
         // time; that throws ERR_HTTP_HEADERS_SENT inside this async 'end'
         // handler, where nothing can catch it, and takes the daemon down.
         this.clientRegistry?.touch({ ...payload.client, client_id: normalizeClientId(payload.client?.client_id) ?? clientId });
-        const body = JSON.stringify({ ok: true, result });
+        if (ignoredWarning) result = withWarning(result, ignoredWarning);
+        const body = JSON.stringify({ ok: true, result, daemon_version: SERVER_VERSION });
         if (res.destroyed) return;
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(body);
       } catch (e) {
         if (res.headersSent || res.writableEnded || res.destroyed) { res.destroy(); return; }
         let body;
-        try { body = JSON.stringify({ ok: false, error: serializeToolError(e, tool) }); }
-        catch { body = JSON.stringify({ ok: false, error: { code: 'TOOL_FAILED', message: 'Tool failed with non-serializable error details.' } }); }
+        try { body = JSON.stringify({ ok: false, error: serializeToolError(completionError(e, tool, started, !settled), tool), daemon_version: SERVER_VERSION }); }
+        catch { body = JSON.stringify({ ok: false, error: { code: 'TOOL_FAILED', message: 'Tool failed with non-serializable error details.' }, daemon_version: SERVER_VERSION }); }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(body);
       } finally {
+        clearTimeout(queueDeadline);
         clearTimeout(deadline);
         this.controllers.delete(controller);
       }
@@ -384,10 +441,11 @@ export class ControlServer {
   }
 }
 
-function writeControlError(res, status, code, message) {
+function writeControlError(res, status, code, message, extra = {}) {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
   res.end(JSON.stringify({ ok: false, error: { code, message, retryable: status === 429 || status === 503,
-    recovery: status === 429 || status === 503 ? ['Wait for control capacity before submitting another call.'] : [] } }));
+    recovery: status === 429 || status === 503 ? ['Wait for control capacity before submitting another call.'] : [], ...extra },
+  daemon_version: SERVER_VERSION }));
 }
 
 function boundedInteger(value, minimum, maximum, name) {
@@ -405,7 +463,7 @@ function constantTimeEqual(a, b) {
 }
 
 // Client side: connect to a running daemon, forward an RPC call.
-export async function callDaemon({ controlUrl, token, tool, args, timeoutMs = rpcTimeoutFor(tool, args), signal, client } = {}) {
+export async function callDaemon({ controlUrl, token, tool, args, timeoutMs = rpcClientTimeoutFor(tool, args), signal, client } = {}) {
   const url = new URL('/rpc', controlUrl);
   const body = JSON.stringify({ tool, args: args ?? {}, client: { bridge_version: SERVER_VERSION, client_id: normalizeClientId(client?.client_id), task_id: normalizeTaskId(client?.task_id) } });
   return new Promise((resolve, reject) => {
@@ -420,7 +478,10 @@ export async function callDaemon({ controlUrl, token, tool, args, timeoutMs = rp
       callback(value);
     };
     const onAbort = () => {
-      const error = codedCancellation('Daemon RPC was cancelled.');
+      // The request was already submitted: a mutation may have started.
+      const error = READ_ONLY_TOOL_NAMES.has(tool) ? codedCancellation('Daemon RPC was cancelled.')
+        : Object.assign(codedCancellation('Daemon RPC was cancelled; the operation may have started.'), {
+          retryable: false, details: { completion_unknown: true }, recovery: completionRecovery(tool) });
       req.destroy(error);
       finish(reject, error);
     };
@@ -462,7 +523,7 @@ export async function callDaemon({ controlUrl, token, tool, args, timeoutMs = rp
           if (detail?.details !== undefined) error.details = detail.details;
           return finish(reject, error);
         }
-        finish(resolve, parsed.result);
+        finish(resolve, withSkewWarning(parsed.result, parsed.daemon_version));
       });
     });
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -487,9 +548,51 @@ function transportFailure(error, tool) {
     code: error.code === 'DAEMON_TIMEOUT' ? 'DAEMON_TIMEOUT' : 'DAEMON_DISCONNECTED',
     retryable: readOnly,
     details: { transport_code: error.code, completion_unknown: !readOnly },
-    recovery: readOnly ? ['Retry after the daemon is healthy.']
-      : ['Reconnect and inspect status, rules or captured flows to determine whether the operation completed.'],
+    recovery: readOnly ? ['Retry after the daemon is healthy.'] : completionRecovery(tool),
   });
+}
+
+function completionRecovery(tool) {
+  const check = COMPLETION_CHECK[tool] ?? 'get_proxy_status';
+  return [`Call ${check} to see whether ${tool} took effect before resubmitting it; never replay it blindly.`,
+    'get_proxy_status lists recent_operations, which shows when a long tool finishes after its caller stopped waiting.'];
+}
+
+// One contract for a deadline or cancellation: a tool that never started is
+// safe to retry; a mutation that started may still complete in the daemon.
+function completionError(error, tool, started, stillRunning) {
+  if (!['DAEMON_TIMEOUT', 'REQUEST_CANCELLED'].includes(error?.code)) return error;
+  if (!started) {
+    return Object.assign(new Error(`${error.message} Not started; safe to retry.`), { code: error.code, retryable: true,
+      details: { completion_unknown: false, started: false } });
+  }
+  if (READ_ONLY_TOOL_NAMES.has(tool)) return Object.assign(new Error(error.message), { code: error.code, retryable: true });
+  return Object.assign(new Error(`${error.message} ${tool} had started and may still complete.`), { code: error.code, retryable: false,
+    details: { completion_unknown: true, started: true, still_running: stillRunning }, recovery: completionRecovery(tool) });
+}
+
+function queueTimeoutError(waitMs) {
+  return Object.assign(new Error(`Not started; safe to retry. The call waited ${Math.round(waitMs / 1000)} s behind other agents' serial tools.`), {
+    code: 'CONTROL_QUEUE_TIMEOUT', retryable: true, details: { completion_unknown: false, started: false },
+    recovery: ['Another long tool (often Simulator or certificate setup) held the shared queue. Retry after it finishes.'] });
+}
+
+function withWarning(result, warning) {
+  if (!result || typeof result !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(result))) return result;
+  if (result.warnings !== undefined && !Array.isArray(result.warnings)) return result;
+  return { ...result, warnings: [...(result.warnings ?? []), warning] };
+}
+
+// Bridge side: say once per version pair that bridge and daemon differ, so
+// UNKNOWN_TOOL or argument errors during an upgrade have a visible cause.
+const warnedVersionPairs = new Set();
+function withSkewWarning(result, daemonVersion) {
+  if (typeof daemonVersion !== 'string' || daemonVersion === SERVER_VERSION) return result;
+  const pair = `${SERVER_VERSION}\u0000${daemonVersion}`;
+  if (warnedVersionPairs.has(pair)) return result;
+  const warned = withWarning(result, `This ProxyFan bridge runs ${SERVER_VERSION} but the daemon runs ${daemonVersion.slice(0, 32)}. Run npx --yes proxyfan@latest status; restart the daemon or the MCP client so both run the same version.`);
+  if (warned !== result) warnedVersionPairs.add(pair);
+  return warned;
 }
 
 function serializeToolError(error, tool) {

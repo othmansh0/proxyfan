@@ -111,6 +111,16 @@ export function createRoutingClaimsStore({ directory = STATE_DIR, now = Date.now
       const removed = data.claims.filter(c => claim_id ? c.claim_id === claim_id : c.client_id === client_id && (c.task_id ?? null) === (task_id ?? null));
       data.claims = data.claims.filter(c => !removed.includes(c)); return removed;
     }),
+    // A task lease taken back by its token moves the task's claims to the new
+    // client id; a claim the new client already holds for that task wins.
+    reassignClaims: ({ from_client_id, to_client_id, task_id = null }) => mutate(data => {
+      const moved = [];
+      if (data.claims.some(c => c.client_id === to_client_id && (c.task_id ?? null) === (task_id ?? null))) return moved;
+      for (const c of data.claims) if (c.client_id === from_client_id && (c.task_id ?? null) === (task_id ?? null)) {
+        c.client_id = to_client_id; moved.push({ ...c });
+      }
+      return moved;
+    }),
     removeAllClaims: () => mutate(data => { const removed = data.claims; data.claims = []; return removed; }),
     sweepExpired: ({ now: at = now() } = {}) => mutate(data => {
       const expired = data.claims.filter(c => time(c.expires_at) <= time(at) && c.expired_at !== c.expires_at);

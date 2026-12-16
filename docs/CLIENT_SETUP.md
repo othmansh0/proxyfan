@@ -42,9 +42,49 @@ Upstream configuration references: [Claude Code MCP](https://code.claude.com/doc
 
 Automatic upgrades preserve proxy/control ports, textual capture policy and TLS passthrough. Services using custom CA files, upstream chaining, raw storage or remote access require the advanced `install` command with those explicit settings; `init` refuses to reset them to defaults.
 
+## If init fails
+
+`init` checks Node, the capture database driver and the ports before it installs anything. A failed check stops setup with the cause and the next command:
+
+- `NODE_TOO_OLD`: Node is older than 22. Install Node 22 or newer and run the same command again.
+- `SQLITE_DRIVER_UNLOADABLE`: the capture database driver does not load on this Node. Use Node 22 or newer, which includes `node:sqlite`.
+- `PORT_BUSY`: another program uses the proxy (8080), PAC (8081) or control (8082) port. The message names the program when it can. Stop it, or choose another port, for example `npx --yes proxyfan@latest init --proxy-port 18080`. `--pac-port` and `--control-port` work the same way.
+- A warning, not a failure, when Node comes from a version manager (nvm, fnm, Volta, asdf, mise or a Homebrew Cellar path). The service runs through a link in the state directory (`~/.proxyfan/bin/node` by default), not the version-manager path. If you remove that Node version, run `npx --yes proxyfan@latest init --upgrade` again to re-point the link.
+
+`install` runs the same checks. The `init` output also names the state directory it uses.
+
+## Check the install
+
+```bash
+npx --yes proxyfan@latest status
+```
+
+`status` prints the service state and a `health` list of pass/fail checks: the LaunchAgent is loaded, the service answers, the Node binary, runtime and bridge entry exist, the versions match, the ports, and each registered client points at this state directory with a command that exists. Each failed check has a `fix` command. `status` exits with code 1 when a check fails.
+
+## Remove ProxyFan
+
+```bash
+npx --yes proxyfan@latest uninstall
+```
+
+By default `uninstall`:
+
+- stops and removes the daemon and guardian LaunchAgents, and confirms each one stopped;
+- removes the `proxyfan` entries that this state directory added to Claude Code, Cursor, Claude Desktop and Codex, and keeps entries it did not add;
+- removes the ProxyFan CA from your login keychain.
+
+It keeps the state directory (captures, the CA key, rules and configuration backups), the installed runtime copies, and the CA in Simulators where it was installed. The result lists each item left behind, with its size where known and the command that removes it. It also reports any Mac proxy setting that still points at a ProxyFan port.
+
+| Flag | Effect |
+| --- | --- |
+| `--keep-ca` | Keep the CA in the login keychain. |
+| `--keep-clients` | Keep the client entries `init` added. |
+| `--purge-runtime` | Also delete the installed runtime copies. Never deletes captures or the CA, and is skipped while a job is still loaded. |
+| `--force` | Uninstall even while capture is running. Without it, `uninstall` refuses (`CAPTURE_BUSY`), or refuses when it cannot read the capture status (`CAPTURE_STATUS_UNKNOWN`). |
+
 ## Migrate from private GitHub Packages
 
-For the former package name, first read [Migrate from proxy-mcp](#migrate-from-proxy-mcp).
+For the former package name, first read [Migrate from Proxy Mate](#migrate-from-proxy-mcp).
 
 ProxyFan installs from the public npm registry under the unscoped name `proxyfan`. If your default npm registry points elsewhere, set the public registry for this command:
 

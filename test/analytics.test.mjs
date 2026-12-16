@@ -28,3 +28,14 @@ test('capture assertions provide deterministic CI pass and failure details', () 
   assert.equal(result.passed, false);
   assert.deepEqual(result.failed.map((entry) => entry.assertion), ['max_failures', 'allowed_statuses']);
 });
+
+test('passthrough flows to IP-address hosts are counted apart, not as failures', () => {
+  const ok = { request: { method: 'GET', url: 'https://api.example.test/a' }, response: { statusCode: 200 } };
+  const passthrough = { request: { method: 'CONNECT', url: 'https://203.0.113.7:443' }, response: null, tls: 'passthrough', reason: 'ip_literal_unsupported' };
+  const analysis = analyzeFlows([ok, passthrough]);
+  assert.equal(analysis.flow_count, 1);
+  assert.equal(analysis.passthrough_count, 1);
+  assert.equal(analysis.failure_count, 0);
+  assert.equal(analysis.error_rate, 0);
+  assert.equal('passthrough_count' in analyzeFlows([ok]), false);
+});

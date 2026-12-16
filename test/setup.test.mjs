@@ -26,7 +26,7 @@ test('first-time setup defaults to one app without asking APIs or touching Mac t
   const { calls, options, output } = wizard(['', '', '', '', 'y']);
   await runCaptureSetup(options);
   assert.deepEqual(calls.map((item) => item.tool), [
-    'list_simulator_apps', 'list_simulator_apps', 'get_proxy_status', 'stop_proxy', 'start_app_capture',
+    'list_simulator_apps', 'list_simulator_apps', 'get_proxy_status', 'start_app_capture',
   ]);
   assert.deepEqual(calls.at(-1).args, { udid: 'sim-1', bundle_id: 'com.example.demo', duration_seconds: 3600 });
   assert.match(output(), /Mac Keychain trust is not requested/);
@@ -88,4 +88,25 @@ test('chat onboarding does not infer broad interception permission from an API U
   assert.deepEqual(chosen.next_calls.map(c => c.tool), ['list_simulator_apps', 'start_app_capture']);
   const domains = gettingStarted({ url: 'https://api.example.com', capture_scope: 'domains' }, state);
   assert.equal(domains.next_calls.at(-1).arguments.domains[0], 'api.example.com');
+});
+
+test('the wizard leaves another app\'s capture running when its own start is refused', async () => {
+  const { calls, options } = wizard(['', '', '', '', 'y'], {
+    start_app_capture: () => { throw Object.assign(new Error('Another app is being captured.'), { code: 'CAPTURE_ALREADY_RUNNING' }); },
+  });
+  await assert.rejects(runCaptureSetup(options), { code: 'CAPTURE_ALREADY_RUNNING' });
+  assert.ok(!calls.some(item => ['stop_app_capture', 'stop_proxy'].includes(item.tool)));
+});
+
+test('the wizard leaves failed app capture cleanup to start_app_capture', async () => {
+  // start_app_capture cleans up its own failed start; a wizard stop could end
+  // a capture someone else started (for example after a failed reuse).
+  for (const code of ['SIMULATOR_TLS_VERIFICATION_FAILED', 'ROUTING_CONFLICT', 'OTHER_CLIENTS_ACTIVE']) {
+    const { calls, options } = wizard(['', '', '', '', 'y'], {
+      start_app_capture: () => { throw Object.assign(new Error('App capture failed.'), { code }); },
+    });
+    await assert.rejects(runCaptureSetup(options), { code });
+    assert.equal(calls.at(-1).tool, 'start_app_capture', code);
+    assert.ok(!calls.some(item => ['stop_app_capture', 'stop_proxy'].includes(item.tool)), code);
+  }
 });

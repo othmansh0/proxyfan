@@ -90,3 +90,135 @@ test('attribution failure passes HTTP through without capture', async (t) => {
   assert.equal((await request(gateway.port, `http://127.0.0.1:${originPort}/`)).body, 'available');
   assert.equal(gateway.status().connections.unknown, 1);
 });
+
+// Many requests over one keep-alive client connection (Mac apps keep theirs
+// open): no socket collects a close listener per request or per re-emit.
+test('keep-alive traffic through the gateway keeps close listeners bounded and emits no MaxListenersExceededWarning', async (t) => {
+  const warnings = [];
+  const onWarning = (warning) => { if (warning.name === 'MaxListenersExceededWarning') warnings.push(warning); };
+  process.on('warning', onWarning);
+  t.after(() => process.off('warning', onWarning));
+  const origin = http.createServer((_req, res) => res.end('ok'));
+  const originPort = await listen(origin);
+  t.after(() => new Promise((resolve) => origin.close(resolve)));
+  for (const identity of ['selected', 'other']) {
+    const engine = new ProxyEngine({ sessionId: `keepalive-${identity}` });
+    await engine.start({ port: 0 });
+    const gateway = new AppProxyGateway({ proxyPort: engine.port, classify: async () => identity });
+    await gateway.start(0);
+    try {
+      const sequential = async (agent, path, count = 22) => {
+        for (let i = 0; i < count; i++) {
+          await new Promise((resolve, reject) => {
+            const outgoing = http.request({ host: '127.0.0.1', port: gateway.port, path: `${path}${i}`, agent }, (response) => {
+              response.resume(); response.on('end', resolve);
+            });
+            outgoing.on('error', reject); outgoing.end();
+          });
+        }
+      };
+      // Proxy-form HTTP over one keep-alive connection to the gateway.
+      const proxied = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      let client;
+      proxied.createConnection = (options) => client = net.connect(options.port, options.host);
+      await sequential(proxied, `http://127.0.0.1:${originPort}/proxied-`);
+      assert.ok(client.listenerCount('close') <= 4, `${identity}: client socket ${client.listenerCount('close')}`);
+      proxied.destroy();
+      // Plain HTTP inside one CONNECT tunnel, kept alive for every request.
+      const tunnel = net.connect(gateway.port, '127.0.0.1');
+      await once(tunnel, 'connect');
+      tunnel.write(`CONNECT 127.0.0.1:${originPort} HTTP/1.1\r\nHost: 127.0.0.1:${originPort}\r\n\r\n`);
+      await once(tunnel, 'data');
+      const tunnelled = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      tunnelled.createConnection = () => tunnel;
+      const sequentialTunnel = async () => {
+        for (let i = 0; i < 22; i++) {
+          await new Promise((resolve, reject) => {
+            const outgoing = http.request({ host: '127.0.0.1', port: originPort, path: `/tunnelled-${i}`, agent: tunnelled }, (response) => {
+              response.resume(); response.on('end', resolve);
+            });
+            outgoing.on('error', reject); outgoing.end();
+          });
+        }
+      };
+      await sequentialTunnel();
+      for (const socket of [...engine.captureSockets.values(), ...gateway.sockets]) {
+        assert.ok(socket.listenerCount('close') <= 9, `${identity}: ${socket.localPort}->${socket.remotePort} has ${socket.listenerCount('close')} close listeners`);
+      }
+      tunnelled.destroy(); tunnel.destroy();
+    } finally {
+      await gateway.stop({ graceMs: 0 });
+      await engine.stop();
+    }
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(warnings.map((warning) => warning.message), []);
+});
+
+// Mac apps keep idle keep-alive connections and HTTPS tunnels open; ending
+// app capture must not wait the whole grace period for them.
+async function connectTunnel(gatewayPort, targetPort) {
+  const socket = net.connect(gatewayPort, '127.0.0.1');
+  socket.on('error', () => {});
+  await once(socket, 'connect');
+  const established = once(socket, 'data');
+  socket.write(`CONNECT 127.0.0.1:${targetPort} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`);
+  assert.match((await established)[0].toString(), /200 Connection Established/);
+  return socket;
+}
+
+test('gateway stop closes idle keep-alive connections and idle tunnels at once', async (t) => {
+  const origin = http.createServer((_req, res) => res.end('ok'));
+  const originPort = await listen(origin);
+  t.after(() => new Promise((resolve) => origin.close(resolve)));
+  const echo = net.createServer((socket) => { socket.on('error', () => {}); socket.pipe(socket); });
+  const echoPort = await listen(echo);
+  t.after(() => new Promise((resolve) => echo.close(resolve)));
+  const gateway = new AppProxyGateway({ proxyPort: 1, classify: async () => 'other' });
+  await gateway.start(0);
+  const agent = new http.Agent({ keepAlive: true });
+  t.after(() => agent.destroy());
+  await new Promise((resolve) => http.get({ host: '127.0.0.1', port: gateway.port, path: `http://127.0.0.1:${originPort}/`, agent },
+    (response) => { response.resume(); response.on('end', resolve); }));
+  // An answered tunnel: the client wrote, the upstream echoed, then silence.
+  const tunnel = await connectTunnel(gateway.port, echoPort);
+  const answered = once(tunnel, 'data');
+  tunnel.write('ping');
+  await answered;
+  const started = Date.now();
+  await gateway.stop({ graceMs: 5000 });
+  assert.ok(Date.now() - started < 1000, `stop took ${Date.now() - started} ms`);
+  tunnel.resume();
+  if (!tunnel.destroyed) await once(tunnel, 'close'); // the gateway closed the idle tunnel
+});
+
+test('gateway stop still waits for a request or tunnel in flight, up to the grace', async (t) => {
+  let release;
+  const origin = http.createServer((_req, res) => { release = () => res.end('late'); });
+  const originPort = await listen(origin);
+  t.after(() => new Promise((resolve) => { origin.closeAllConnections(); origin.close(resolve); }));
+  const silent = net.createServer((socket) => { socket.on('error', () => {}); socket.resume(); }); // reads, never answers
+  const silentPort = await listen(silent);
+  t.after(() => new Promise((resolve) => silent.close(resolve)));
+  // An HTTP request in flight finishes before the gateway stops.
+  const gateway = new AppProxyGateway({ proxyPort: 1, classify: async () => 'other' });
+  await gateway.start(0);
+  const response = new Promise((resolve) => http.get({ host: '127.0.0.1', port: gateway.port, path: `http://127.0.0.1:${originPort}/` },
+    (received) => { let body = ''; received.on('data', (data) => body += data); received.on('end', () => resolve(body)); }));
+  while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+  const stopping = gateway.stop({ graceMs: 5000 });
+  setTimeout(() => release(), 300);
+  const started = Date.now();
+  assert.equal(await response, 'late');
+  await stopping;
+  assert.ok(Date.now() - started >= 250, 'stop waited for the response');
+  // A tunnel whose client wrote and is still waiting for an answer keeps the grace.
+  const second = new AppProxyGateway({ proxyPort: 1, classify: async () => 'other' });
+  await second.start(0);
+  const tunnel = await connectTunnel(second.port, silentPort);
+  tunnel.write('request awaiting an answer');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const begun = Date.now();
+  await second.stop({ graceMs: 700 });
+  assert.ok(Date.now() - begun >= 600, `stop returned after ${Date.now() - begun} ms`);
+});

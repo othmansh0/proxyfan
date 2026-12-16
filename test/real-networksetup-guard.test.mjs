@@ -13,5 +13,5 @@ test('real networksetup is refused inside test runs unless explicitly allowed', 
   await assert.rejects(targetedAutoProxyOff('ProxyFan Guard Test Service'), { code: 'REAL_NETWORKSETUP_BLOCKED' });
   const calls = [];
   await setAutoProxyOff('Fake', async (...args) => { calls.push(args); return { stdout: '' }; });
-  assert.equal(calls.length, 2, 'injected runners are unaffected');
+  assert.equal(calls.length, 1, 'injected runners are unaffected');
 });

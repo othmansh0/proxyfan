@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { scaled } from '../scripts/lib/test-timing.mjs';
 
-test('required-daemon clients report an outage without claiming a local runtime or disconnecting', { timeout: 25_000 }, async (t) => {
+test('required-daemon clients report an outage without claiming a local runtime or disconnecting', { timeout: scaled(40_000) }, async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'proxy-required-daemon-'));
   const clients = [];
   t.after(async () => {

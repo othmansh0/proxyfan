@@ -33,6 +33,7 @@ import {
   validateMatcherObject, validateMatchQuery,
 } from './url-match.mjs';
 
+const IPV4_LITERAL_PASSTHROUGH = '(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})';
 const activeSocketSets = new Set();
 const activeConnections = () => [...activeSocketSets].reduce((total, sockets) => total + sockets.size, 0);
 
@@ -288,10 +289,14 @@ export class ProxyEngine {
       ({ keyPath, certPath } = await ensureCA());
     }
     await validateCA(keyPath, certPath);
-    const httpsOptions = { keyPath, certPath };
-    if (Array.isArray(tlsPassthrough) && tlsPassthrough.length > 0) {
-      httpsOptions.tlsPassthrough = tlsPassthrough.map((h) => ({ hostname: h }));
-    }
+    // mockttp cannot issue a leaf with an iPAddress SAN (a no-SNI client gets
+    // CN=localhost), so IPv4-literal CONNECT targets are tunnelled undecrypted
+    // and recorded as passthrough stubs. mockttp tests IPv6 targets unbracketed,
+    // so no pattern can match those.
+    const httpsOptions = { keyPath, certPath, tlsPassthrough: [
+      ...(Array.isArray(tlsPassthrough) ? tlsPassthrough.map((h) => ({ hostname: h })) : []),
+      { hostname: IPV4_LITERAL_PASSTHROUGH },
+    ] };
     // We own bounded, redacted capture storage. Mockttp's default per-rule
     // history otherwise retains every raw request forever (including secrets).
     const opts = { https: httpsOptions, recordTraffic: false, suggestChanges: false };
@@ -311,7 +316,7 @@ export class ProxyEngine {
       this.server = null;
       this.port = null;
       if (e?.code === 'EADDRINUSE') {
-        const wrapped = new Error(`proxy port :${port} is busy — another process is listening (try \`proxyfan doctor\` to inspect and clear orphans).`);
+        const wrapped = new Error(`proxy port :${port} is busy — another process is listening (try \`npx --yes proxyfan@latest doctor\` to inspect and clear orphans).`);
         wrapped.code = 'PROXY_PORT_BUSY';
         wrapped.cause = e;
         throw wrapped;
@@ -332,6 +337,9 @@ export class ProxyEngine {
       // same peer port. Keep the outer TCP socket: its owner lookup is already
       // running, and a fresh socket object would lose the first request's device.
       const outer = this.captureSockets.get(socket.remotePort);
+      // mockttp also re-emits the same socket for each layer (CONNECT, protocol
+      // sniffing): it is already tracked, so add no second close listener.
+      if (outer === socket) return;
       if (outer && outer !== socket && !outer.destroyed) return;
       this.captureSockets.set(socket.remotePort, socket);
       try { this.deviceResolver(socket); } catch { increment('proxy.attribution_degraded'); }
@@ -377,6 +385,7 @@ export class ProxyEngine {
       await this.#attachCaptureHandlers();
       await this.#attachWebSocketHandlers();
       await this.#attachDiagnosticHandlers();
+      await this.#attachIpLiteralPassthrough();
       await this.#registerDefaultPassThroughs();
     } catch (error) {
       await this.#stop();
@@ -552,6 +561,39 @@ export class ProxyEngine {
     });
   }
 
+  // IP-literal CONNECT targets bypass interception (see #start). Keep a stub
+  // flow so the request is visible, with the reason it was not decrypted.
+  async #attachIpLiteralPassthrough() {
+    await this.server.on('tls-passthrough-opened', (event) => {
+      const { hostname, port } = event?.destination ?? {};
+      if (!isIP(hostname ?? '')) return;
+      let attribution;
+      try {
+        const route = this.#routedApp(event);
+        if (route) attribution = route.attribution();
+        else {
+          const socket = this.captureSockets.get(event.remotePort);
+          attribution = this.attributeFlow(hostname, socket ? this.deviceResolver(socket) : null);
+        }
+      } catch {
+        increment('proxy.attribution_degraded');
+        attribution = { owner_client: null, owner_task: null, device_udid: null, attribution: 'unknown' };
+      }
+      const id = event.id ?? crypto.randomUUID();
+      const authority = `${isIP(hostname) === 6 ? `[${hostname}]` : hostname}${port && port !== 443 ? `:${port}` : ''}`;
+      this.#queueCapture(id, async () => {
+        if (!this.recording) return;
+        const flow = { id, timestamp: Date.now(), ...attribution, tls: 'passthrough', reason: 'ip_literal_unsupported',
+          request: { method: 'CONNECT', url: `https://${authority}`, protocol: 'https', http_version: null, hostname, path: null,
+            headers: {}, body_size: 0, matched_rule_id: null, remote_ip: event.remoteIpAddress ?? null,
+            remote_port: event.remotePort ?? null, timing: jsonSafe(event.timingEvents) },
+          response: null };
+        this.#rememberFlow(flow);
+        await this.#persistFlow(flow);
+      });
+    });
+  }
+
   #routedApp(req) {
     try { return this.appRoute?.isRouted(req.remotePort ?? req.remote_port) ? this.appRoute : null; }
     catch { return null; }
@@ -676,13 +718,28 @@ export class ProxyEngine {
   }
 
   async #attachWebSocketHandlers() {
-    for (const [event, handler] of Object.entries(mockttpWebSocketHandlers(this.webSocketStore))) {
+    const attribute = req => this.#webSocketAttribution(req);
+    for (const [event, handler] of Object.entries(mockttpWebSocketHandlers(this.webSocketStore, { attribute }))) {
       try {
         await this.server.on(event, async (payload) => {
           handler(payload);
           await this.#flushWebSocketStore();
         });
       } catch { /* feature unavailable in this Mockttp build */ }
+    }
+  }
+
+  // Stamp a WebSocket upgrade the way HTTP flows are stamped on request.
+  #webSocketAttribution(req) {
+    try {
+      const route = this.#routedApp(req);
+      if (route) return route.attribution();
+      const socket = this.captureSockets.get(req.remotePort ?? req.remote_port);
+      const device = socket ? this.deviceResolver(socket) : null;
+      return this.attributeFlow(req.hostname ?? new URL(req.url).hostname, device);
+    } catch {
+      increment('proxy.attribution_degraded');
+      return { owner_client: null, owner_task: null, device_udid: null, attribution: 'unknown' };
     }
   }
 
@@ -997,7 +1054,9 @@ export class ProxyEngine {
       .map((rule) => {
         const evaluation = evaluateRule(rule, normalizedRequest);
         if (rule.match_scope === 'mine') {
-          const inScope = this.breakpointScope({ owner: rule.owner, hostname: new URL(normalizedRequest.url).hostname,
+          // Like the live matcher, the active app capture decides for its own Simulator.
+          const appRoute = request.device_udid && this.appRoute?.attribution().device_udid === request.device_udid ? this.appRoute : null;
+          const inScope = appRoute ? appRoute.inScope(rule.owner) : this.breakpointScope({ owner: rule.owner, hostname: new URL(normalizedRequest.url).hostname,
             device_udid: request.device_udid ?? null });
           evaluation.criteria.push(matchCriterion('match_scope', inScope, 'mine'));
           evaluation.matched &&= inScope;

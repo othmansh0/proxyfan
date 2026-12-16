@@ -11,6 +11,7 @@ import { X509Certificate } from 'node:crypto';
 import os from 'node:os';
 import { STATE_DIR } from './config.mjs';
 import { atomicWriteFile } from './state.mjs';
+import { testHooksAllowed } from './test-hooks.mjs';
 
 const execFileP = promisify(execFile);
 const COMMAND_TIMEOUT_MS = 30_000;
@@ -24,16 +25,28 @@ function commandOptions(developerDir, timeout = COMMAND_TIMEOUT_MS) {
   };
 }
 
-async function run(file, args, { developerDir, timeout } = {}) {
+async function defaultRun(file, args, { developerDir, timeout } = {}) {
   return execFileP(file, args, commandOptions(developerDir, timeout));
 }
+let runner = defaultRun;
+const run = (file, args, options) => runner(file, args, options);
+// Test seam: node --test replaces xcrun/simctl with a fake. Production refuses it.
+export function setSimulatorCommandRunnerForTests(fake) {
+  if (!testHooksAllowed()) throw new Error('Simulator command fakes are test-only.');
+  runner = fake ?? defaultRun;
+}
+
+const isIosRuntime = runtime => /SimRuntime\.iOS-/.test(runtime ?? '');
 
 function simctlArgs(deviceSet, ...args) {
   return ['simctl', ...(deviceSet ? ['--set', path.resolve(deviceSet)] : []), ...args];
 }
 
 export async function simulatorPreflight({ developer_dir } = {}) {
-  const candidates = await xcodeCandidates(developer_dir);
+  // An explicit developer_dir is the only candidate: falling back to another
+  // Xcode would silently ignore the caller's choice.
+  const explicit = explicitDeveloperDir(developer_dir);
+  const candidates = explicit ? (explicit.includes('.app/Contents/Developer') ? [explicit] : []) : await xcodeCandidates();
   const attempted = [];
   for (const candidate of candidates) {
     try {
@@ -65,6 +78,11 @@ export async function simulatorPreflight({ developer_dir } = {}) {
       attempted.push({ developer_dir: candidate, error: compactError(error) });
     }
   }
+  if (explicit) {
+    return failurePreflight('XCODE_DEVELOPER_DIR_UNUSABLE',
+      `The developer_dir ${explicit} is not a usable full Xcode with simctl. Pass an Xcode .app path or its Contents/Developer folder, or omit developer_dir.`,
+      { developer_dir: explicit, attempted });
+  }
 
   let selected = null;
   try { selected = (await run('/usr/bin/xcode-select', ['-p'])).stdout.trim(); } catch { /* absent */ }
@@ -82,9 +100,14 @@ function failurePreflight(code, message, extra = {}) {
   return { ok: false, code, message, recovery: message, ...extra };
 }
 
-async function xcodeCandidates(explicit) {
+function explicitDeveloperDir(value) {
+  if (!value) return null;
+  const resolved = path.resolve(value);
+  return /\.app$/i.test(resolved) ? path.join(resolved, 'Contents', 'Developer') : resolved;
+}
+
+async function xcodeCandidates() {
   const values = [];
-  if (explicit) values.push(path.resolve(explicit));
   if (process.env.DEVELOPER_DIR) values.push(path.resolve(process.env.DEVELOPER_DIR));
   try { values.push((await run('/usr/bin/xcode-select', ['-p'])).stdout.trim()); } catch { /* absent */ }
   values.push('/Applications/Xcode.app/Contents/Developer');
@@ -96,8 +119,8 @@ async function xcodeCandidates(explicit) {
   return [...new Set(values.filter((v) => v && v.includes('.app/Contents/Developer')))];
 }
 
-export async function listSimulators({ scope = 'booted', device_ids, developer_dir, device_set } = {}) {
-  const preflight = await simulatorPreflight({ developer_dir });
+export async function listSimulators({ scope = 'booted', device_ids, developer_dir, device_set, preflight: known, ios_only = false } = {}) {
+  const preflight = known?.ok ? known : await simulatorPreflight({ developer_dir });
   if (!preflight.ok) return { preflight, simulators: [] };
   let stdout;
   try {
@@ -119,6 +142,7 @@ export async function listSimulators({ scope = 'booted', device_ids, developer_d
       if (!device?.isAvailable || !device?.udid) continue;
       if (scope === 'booted' && device.state !== 'Booted') continue;
       if (wanted.size && !wanted.has(device.udid)) continue;
+      if (ios_only && !wanted.size && !isIosRuntime(runtime)) continue;
       simulators.push({
         udid: device.udid,
         name: device.name,
@@ -225,13 +249,15 @@ export async function setupSimulatorCertificates({
   restart_apps = false,
   bundle_id,
   device_set,
+  signal,
 } = {}) {
   const certificate = await inspectCertificate(cert_path);
   if (!certificate.ok) return { ok: false, certificate, results: [] };
   // Explicit device_ids are looked up regardless of state, so a shut-down or
-  // mistyped target is reported instead of silently filtered out.
+  // mistyped target is reported instead of silently filtered out. The default
+  // set is iOS only; explicitly requested devices pass through.
   const requested = device_ids?.length ? [...new Set(device_ids)] : null;
-  const listed = await listSimulators({ scope: requested ? 'all_available' : scope, device_ids, developer_dir, device_set });
+  const listed = await listSimulators({ scope: requested ? 'all_available' : scope, device_ids, developer_dir, device_set, ios_only: true });
   if (!listed.preflight.ok) return { ok: false, certificate, preflight: listed.preflight, results: [] };
   const missing = requested ? requested.filter(id => !listed.simulators.some(sim => sim.udid === id)) : [];
   if (listed.simulators.length === 0) {
@@ -246,45 +272,67 @@ export async function setupSimulatorCertificates({
   const results = missing.map(udid => ({ udid, status: 'not_found', certificate_imported: false,
     recovery: 'No available Simulator has this UDID. Check list_simulator_apps or `xcrun simctl list devices`.' }));
   for (const sim of listed.simulators) {
-    const initiallyBooted = sim.state === 'Booted';
+    // Cancel only between devices, never inside one device's install-and-restart.
+    if (signal?.aborted) {
+      const done = listed.simulators.indexOf(sim);
+      const untouched = listed.simulators.slice(done).map(s => ({ ...s, status: 'cancelled', certificate_imported: false,
+        recovery: 'Cancelled before this Simulator was touched. Rerun setup_simulator_certificate for it.' }));
+      throw Object.assign(new Error(`Certificate setup was cancelled after ${done} of ${listed.simulators.length} Simulator(s).`), {
+        code: 'REQUEST_CANCELLED', retryable: true, details: { results: [...results, ...untouched] } });
+    }
+    // A Booting device belongs to the user: wait for it, never shut it down.
+    const initiallyBooted = sim.state === 'Booted' || sim.state === 'Booting';
+    if (sim.state === 'Shutting Down') {
+      results.push({ ...sim, status: 'shutting_down', certificate_imported: false, recovery: 'This Simulator is shutting down. Wait until it has stopped, then retry.' });
+      continue;
+    }
     if (!initiallyBooted && !boot_shutdown) {
       results.push({ ...sim, status: 'skipped_shutdown', recovery: 'Pass boot_shutdown=true to temporarily boot this simulator.' });
       continue;
     }
     try {
-      if (!initiallyBooted) {
-        await run('/usr/bin/xcrun', simctlArgs(device_set, 'bootstatus', sim.udid, '-b'), {
-          developerDir: listed.preflight.developer_dir, timeout: BOOT_TIMEOUT_MS,
+      let result;
+      try {
+        if (sim.state !== 'Booted') {
+          await run('/usr/bin/xcrun', simctlArgs(device_set, 'bootstatus', sim.udid, '-b'), {
+            developerDir: listed.preflight.developer_dir, timeout: BOOT_TIMEOUT_MS,
+          });
+        }
+        await trustCaOnSimulator(sim.udid, certificate.der_path, {
+          developer_dir: listed.preflight.developer_dir, device_set,
         });
-      }
-      await trustCaOnSimulator(sim.udid, certificate.der_path, {
-        developer_dir: listed.preflight.developer_dir, device_set,
-      });
-      let restart = null;
-      if (restart_apps) restart = await restartSimApps({ udid: sim.udid, bundle_id, developer_dir: listed.preflight.developer_dir, device_set });
-      results.push({
-        ...sim,
-        status: 'trusted_root_imported',
-        certificate_imported: true,
-        system_tls_verified: false,
-        manual_trust_may_be_required: false,
-        verification_note: 'simctl imported the CA into the trusted root store. Run verify_simulator_certificate to verify native URLSession TLS trust.',
-        recovery: 'If HTTPS still fails, run verify_simulator_certificate, then check routing and app-specific certificate pinning.',
-        restart,
-      });
-    } catch (error) {
-      if (isDuplicateCertificateError(error)) {
-        results.push({
+        result = {
           ...sim,
-          status: 'already_present_unverified',
+          status: 'trusted_root_imported',
           certificate_imported: true,
           system_tls_verified: false,
-          manual_trust_may_be_required: true,
-          recovery: 'The CA already exists. If HTTPS still fails, enable proxyfan CA under Simulator Settings > General > About > Certificate Trust Settings.',
-        });
-      } else {
-        results.push({ ...sim, status: 'failed', error: classifySimctlError(error) });
+          manual_trust_may_be_required: false,
+          verification_note: 'simctl imported the CA into the trusted root store. Run verify_simulator_certificate to verify native URLSession TLS trust.',
+          recovery: 'If HTTPS still fails, run verify_simulator_certificate, then check routing and app-specific certificate pinning.',
+          restart: null,
+        };
+      } catch (error) {
+        if (isDuplicateCertificateError(error)) {
+          result = {
+            ...sim,
+            status: 'already_present_unverified',
+            certificate_imported: true,
+            system_tls_verified: false,
+            manual_trust_may_be_required: true,
+            recovery: 'The CA already exists. If HTTPS still fails, enable proxyfan CA under Simulator Settings > General > About > Certificate Trust Settings.',
+          };
+        } else {
+          result = { ...sim, status: 'failed', error: classifySimctlError(error) };
+        }
       }
+      // The restart is recorded on its own, so its failure never marks an
+      // imported CA as failed.
+      const restartWanted = restart_apps && (result.status === 'trusted_root_imported' || (result.status === 'already_present_unverified' && bundle_id));
+      if (restartWanted) {
+        try { result.restart = await restartSimApps({ udid: sim.udid, bundle_id, developer_dir: listed.preflight.developer_dir, device_set }); }
+        catch (error) { result.restart = { ok: false, restarted: [], failed: [{ udid: sim.udid, name: sim.name, failures: [{ bundle: bundle_id ?? null, error: compactError(error) }] }] }; }
+      }
+      results.push(result);
     } finally {
       if (!initiallyBooted && boot_shutdown) {
         try {
@@ -294,10 +342,11 @@ export async function setupSimulatorCertificates({
     }
   }
   return {
-    ok: results.every((r) => r.status !== 'failed' && r.status !== 'not_found' && !(requested && r.status === 'skipped_shutdown')),
+    ok: results.every((r) => r.status !== 'failed' && r.status !== 'not_found' && !(requested && ['skipped_shutdown', 'shutting_down'].includes(r.status))),
     certificate,
     preflight: listed.preflight,
     results,
+    restart_failed: results.flatMap((r) => r.restart?.failed ?? []),
     device_set: device_set ? path.resolve(device_set) : null,
   };
 }
@@ -354,11 +403,26 @@ export async function restartAppOnSimulator(udid, bundleId, { developer_dir, dev
   await run('/usr/bin/xcrun', simctlArgs(device_set, 'launch', udid, bundleId), { developerDir: developer_dir });
 }
 
-export async function restartSimApps({ udid, bundle_id, developer_dir, device_set } = {}) {
-  const listed = await listSimulators({ scope: 'booted', device_ids: udid ? [udid] : undefined, developer_dir, device_set });
-  if (!listed.preflight.ok) return { restarted: [], failed: [], preflight: listed.preflight };
-  if (listed.simulators.length === 0) return { restarted: [], failed: [], skipped: 'no booted simulators' };
-  const restarted = [], failed = [];
+export async function restartSimApps({ udid, bundle_id, all = false, developer_dir, device_set } = {}) {
+  if (!udid && !bundle_id && all !== true) {
+    throw Object.assign(new Error('restart_sim_apps needs a udid or bundle_id, or all: true to restart every running app on every booted Simulator.'), {
+      code: 'RESTART_TARGET_REQUIRED', retryable: false,
+      recovery: ['Pass bundle_id for the app under test, udid for one Simulator, or all: true to restart everything deliberately.'],
+    });
+  }
+  // An explicit udid is looked up in any state so a shut-down or unknown
+  // device is reported instead of silently counted as success.
+  const listed = await listSimulators({ scope: udid ? 'all_available' : 'booted', device_ids: udid ? [udid] : undefined, developer_dir, device_set });
+  if (!listed.preflight.ok) return { ok: false, restarted: [], failed: [], preflight: listed.preflight };
+  if (udid && !listed.simulators.length) {
+    return { ok: false, restarted: [], failed: [], devices: [{ udid, status: 'not_found', recovery: 'No available Simulator has this UDID.' }], skipped: `Simulator ${udid} was not found.` };
+  }
+  const notBooted = listed.simulators.filter(sim => sim.state !== 'Booted');
+  if (udid && notBooted.length) {
+    return { ok: false, restarted: [], failed: [], devices: notBooted.map(sim => ({ udid: sim.udid, name: sim.name, state: sim.state, status: 'not_booted', recovery: 'Boot this Simulator, then retry.' })), skipped: `Simulator ${udid} is not booted.` };
+  }
+  if (listed.simulators.length === 0) return { ok: true, restarted: [], failed: [], skipped: 'no booted simulators' };
+  const restarted = [], failed = [], devices = [];
   for (const sim of listed.simulators) {
     const bundles = bundle_id ? [bundle_id] : await listRunningAppsOnSimulator(sim.udid, { developer_dir: listed.preflight.developer_dir, device_set });
     const ok = [], errors = [];
@@ -366,13 +430,17 @@ export async function restartSimApps({ udid, bundle_id, developer_dir, device_se
       try { await restartAppOnSimulator(sim.udid, bundle, { developer_dir: listed.preflight.developer_dir, device_set }); ok.push(bundle); }
       catch (error) { errors.push({ bundle, error: compactError(error) }); }
     }
-    restarted.push({ udid: sim.udid, name: sim.name, restarted_bundles: ok });
+    if (ok.length || !errors.length) restarted.push({ udid: sim.udid, name: sim.name, restarted_bundles: ok });
     if (errors.length) failed.push({ udid: sim.udid, name: sim.name, failures: errors });
+    devices.push({ udid: sim.udid, name: sim.name, status: !errors.length ? 'restarted' : ok.length ? 'partially_restarted' : 'failed' });
   }
-  return { restarted, failed };
+  return { ok: failed.length === 0, restarted, failed, devices };
 }
 
-export function watchSimulators({ interval = 5000, certPath, developer_dir, onNew, onResult,
+// certPath may be a function returning the active CA path. A changed path or
+// certificate (CA rotation) clears the reconciled set so booted Simulators get
+// the new CA. The Xcode preflight runs once and again only after a failure.
+export function watchSimulators({ interval = 5000, certPath, developer_dir, preflight: initialPreflight, onNew, onResult,
   list = listSimulators, trust = trustCaOnSimulator,
 } = {}) {
   let stopped = false;
@@ -380,12 +448,18 @@ export function watchSimulators({ interval = 5000, certPath, developer_dir, onNe
   const reconciled = new Set();
   let ticking = false;
   let pending = Promise.resolve();
+  let preflight = initialPreflight?.ok ? initialPreflight : null;
+  let caIdentity = null;
   const tick = async () => {
     if (stopped || ticking) return;
     ticking = true;
     try {
-      const listed = await list({ scope: 'booted', developer_dir });
-      if (!listed.preflight.ok) throw new Error(listed.preflight.recovery ?? 'Simulator tooling unavailable.');
+      const activeCert = typeof certPath === 'function' ? await certPath() : certPath;
+      const identity = await certificateIdentity(activeCert);
+      if (identity !== caIdentity) { reconciled.clear(); caIdentity = identity; }
+      const listed = await list({ scope: 'booted', developer_dir, preflight, ios_only: true });
+      if (!listed.preflight.ok) { preflight = null; throw new Error(listed.preflight.recovery ?? 'Simulator tooling unavailable.'); }
+      preflight = listed.preflight;
       if (stopped) return;
       const active = new Set(listed.simulators.map((sim) => sim.udid));
       for (const udid of reconciled) if (!active.has(udid)) reconciled.delete(udid);
@@ -393,7 +467,7 @@ export function watchSimulators({ interval = 5000, certPath, developer_dir, onNe
         if (stopped) break;
         let result;
         try {
-          await trust(sim.udid, certPath, { developer_dir: listed.preflight.developer_dir });
+          await trust(sim.udid, activeCert, { developer_dir: listed.preflight.developer_dir });
           reconciled.add(sim.udid);
           result = { ...sim, status: 'trusted_root_imported' };
           if (!stopped && onNew) await onNew(sim);
@@ -409,6 +483,7 @@ export function watchSimulators({ interval = 5000, certPath, developer_dir, onNe
         if (!stopped && onResult) await onResult(result);
       }
     } catch (error) {
+      preflight = null;
       if (!stopped && onResult) await onResult({ status: 'watcher_error', error: classifySimctlError(error) });
     } finally {
       ticking = false;
@@ -418,6 +493,11 @@ export function watchSimulators({ interval = 5000, certPath, developer_dir, onNe
   const schedule = () => { pending = tick().catch(() => {}); };
   schedule();
   return async () => { stopped = true; if (timer) clearTimeout(timer); await pending; };
+}
+
+async function certificateIdentity(certPath) {
+  try { return `${certPath}\n${new X509Certificate(await fs.readFile(certPath)).fingerprint256}`; }
+  catch { return `${certPath}`; }
 }
 
 function classifySimctlError(error) {

@@ -22,8 +22,21 @@ import { selectNetworkService } from './network-service.mjs';
 
 const execFileP = promisify(execFile);
 const NETWORKSETUP = networksetupBinary();
+// execFile reports a failed exit as a numeric `code`: never pass that on as
+// ours. Abort, timeout and ProxyFan-coded errors keep their own code.
+const clip = value => String(value ?? '').trim().slice(0, 1000);
+function commandFailure(error, args, failureCode) {
+  if (error?.name === 'AbortError' || (typeof error?.code === 'string' && /_/.test(error.code) && !error.code.startsWith('ERR_'))) return error;
+  const output = clip(error?.stderr) || clip(error?.stdout);
+  return Object.assign(new Error([String(error?.message ?? error).trim(), output].filter(Boolean).join(': '), { cause: error }), {
+    code: failureCode, retryable: false,
+    recovery: 'Inspect routing with get_proxy_status; the recorded PAC settings are kept for recovery.',
+    details: { command: [NETWORKSETUP, ...args].join(' '), exit_code: error?.code ?? null, stderr: clip(error?.stderr), stdout: clip(error?.stdout) },
+  });
+}
+
 // Sample host load for every command, including rollback commands.
-async function routingCommand(run, args, { loadavg = os.loadavg, cores = os.availableParallelism(), timeoutCapMs = Infinity, signal, deadline } = {}) {
+async function routingCommand(run, args, { loadavg = os.loadavg, cores = os.availableParallelism(), timeoutCapMs = Infinity, signal, deadline, failureCode = 'ROUTING_COMMAND_FAILED' } = {}) {
   signal?.throwIfAborted();
   const load = Number(loadavg()[0]);
   const cap = Math.min(typeof timeoutCapMs === 'function' ? timeoutCapMs() : timeoutCapMs, deadline == null ? Infinity : deadline - performance.now());
@@ -42,11 +55,30 @@ async function routingCommand(run, args, { loadavg = os.loadavg, cores = os.avai
         recovery: 'Inspect routing status and retry when host load subsides.',
       });
     }
-    throw error;
+    throw commandFailure(error, args, failureCode);
   }
 }
 
 const PAC_FILE = path.join(STATE_DIR, 'proxy.pac');
+// A rollback gets its own budget: the apply's signal or deadline may be spent.
+const ROLLBACK_BUDGET_MS = 30000;
+// Node timers run on a clock that stops while the Mac sleeps. Wait at most this
+// long at a time, then compare the wall clock with the recorded expiry.
+export const LEASE_CHECK_MS = 30000;
+
+export function armLeaseTimer(holder, ms, fire, { now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  clearTimer(holder.leaseTimer);
+  const expiresAt = now() + ms;
+  const wait = () => {
+    holder.leaseTimer = setTimer(() => {
+      if (now() < expiresAt) return wait();
+      holder.leaseTimer = null;
+      fire();
+    }, Math.max(0, Math.min(expiresAt - now(), LEASE_CHECK_MS)));
+    holder.leaseTimer?.unref?.();
+  };
+  wait();
+}
 
 export { PAC_FILE };
 
@@ -70,11 +102,12 @@ function FindProxyForURL(url, host) {
 }
 
 export class PacServer {
-  constructor() {
+  constructor({ now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
     this.server = null;
     this.port = null;
     this.body = '';
     this.leaseTimer = null;
+    this.timers = { now, setTimer, clearTimer };
   }
 
   async start(port) {
@@ -103,7 +136,7 @@ export class PacServer {
         // doesn't silently configure macOS to point at someone else's PAC.
         const existing = await fetchExistingPac(port);
         const reason = existing
-          ? `PAC port :${port} is held by another process. Their PAC ${existing.matches ? 'matches' : 'does NOT match'} ours. Stop the other daemon (try \`proxyfan doctor\`) or pass a different pac_port.`
+          ? `PAC port :${port} is held by another process. Their PAC ${existing.matches ? 'matches' : 'does NOT match'} ours. Stop the other daemon (try \`npx --yes proxyfan@latest doctor\`) or pass a different pac_port.`
           : `PAC port :${port} is busy but not serving PAC content. Free the port and retry.`;
         const err = new Error(reason);
         err.code = 'PAC_PORT_BUSY';
@@ -116,7 +149,7 @@ export class PacServer {
   }
 
   async stop() {
-    clearTimeout(this.leaseTimer);
+    this.timers.clearTimer(this.leaseTimer);
     this.leaseTimer = null;
     if (!this.server) return;
     const closed = new Promise((resolve) => this.server.close(() => resolve()));
@@ -129,14 +162,12 @@ export class PacServer {
   setBody(body) { this.body = body; }
 
   setLease(ms, restore = () => clearPacRouting({ pacServer: this })) {
-    clearTimeout(this.leaseTimer);
-    this.leaseTimer = setTimeout(() => {
+    armLeaseTimer(this, ms, () => {
       restore().catch((error) => {
         this.body = 'function FindProxyForURL() { return "DIRECT"; }';
         process.stderr.write(`[proxyfan] routing lease cleanup failed: ${error.message}\n`);
       });
-    }, ms);
-    this.leaseTimer.unref?.();
+    }, this.timers);
   }
 }
 
@@ -195,8 +226,8 @@ export function validateRoutingDomains(domains, { allowBroad = false } = {}) {
 function routingError(code, message) { return Object.assign(new Error(message), { code, retryable: false, recovery: 'Inspect the routing configuration and correct the request before retrying.' }); }
 
 export async function setAutoProxyOn(networkService, pacUrl, run = execFileP, options = {}) {
-  await routingCommand(run, ['-setautoproxyurl', networkService, pacUrl], options);
-  await routingCommand(run, ['-setautoproxystate', networkService, 'on'], options);
+  await routingCommand(run, ['-setautoproxyurl', networkService, pacUrl], { failureCode: 'ROUTING_APPLY_FAILED', ...options });
+  await routingCommand(run, ['-setautoproxystate', networkService, 'on'], { failureCode: 'ROUTING_APPLY_FAILED', ...options });
 }
 
 export async function getAutoProxyState(networkService, run = execFileP, options = {}) {
@@ -212,10 +243,14 @@ export async function getAutoProxyState(networkService, run = execFileP, options
   }
 }
 
+// macOS refuses an empty PAC URL (exit 4, nothing changed), so only the flag
+// is switched off; the URL stays and is inactive.
 export async function setAutoProxyOff(networkService, run = execFileP, options = {}) {
-  await routingCommand(run, ['-setautoproxystate', networkService, 'off'], options);
-  await routingCommand(run, ['-setautoproxyurl', networkService, ''], options);
+  await routingCommand(run, ['-setautoproxystate', networkService, 'off'], { failureCode: 'ROUTING_RESTORE_FAILED', ...options });
 }
+
+// An enabled ProxyFan PAC URL we do not own was left by a crashed run.
+const OWN_PAC_URL = /^http:\/\/127\.0\.0\.1:\d{1,5}\/proxy\.pac$/;
 
 // Compose a full PAC setup: writes the PAC file, starts the PAC server, applies
 // networksetup. **Records state.json BEFORE touching networksetup** so dirty
@@ -230,7 +265,7 @@ async function applyValidatedPacRouting({ domains, networkService, pacPort, prox
   run = execFileP, select = pickActiveNetworkService, loadavg, cores, manageLease = true, signal, deadline, timeoutCapMs, routingMode = 'legacy', expectedAutoProxy, priorAutoProxyOverride,
 }) {
   const rawRun = run;
-  run = (_file, args) => routingCommand(rawRun, args, { loadavg, cores, signal, deadline, timeoutCapMs });
+  run = (_file, args) => routingCommand(rawRun, args, { loadavg, cores, signal, deadline, timeoutCapMs, failureCode: 'ROUTING_APPLY_FAILED' });
   if (!Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 86400) throw routingError('ROUTING_LEASE_INVALID', 'Routing duration must be 1-86400 seconds.');
   const service = await select(networkService);
   let currentState = await readState();
@@ -241,11 +276,19 @@ async function applyValidatedPacRouting({ domains, networkService, pacPort, prox
     await clearPacRouting({ pacServer, run });
     currentState = await readState();
   }
+  // Finish a half-finished restore first: its leftover is ours, not a conflict or a prior.
+  if (currentState?.routing_active && currentState.routing_phase === 'restoring') {
+    await clearPacRouting({ pacServer, run });
+    currentState = await readState();
+  }
   const actualBefore = await getAutoProxyState(service, run);
   if (actualBefore.unreadable) throw routingError('ROUTING_SNAPSHOT_FAILED', 'Cannot read current PAC settings; nothing was changed.');
   if (expectedAutoProxy && (actualBefore.enabled !== expectedAutoProxy.enabled || actualBefore.url !== expectedAutoProxy.url)) throw routingError('ROUTING_CONFLICT', 'System routing changed during re-arm; nothing was changed.');
   const ownedBefore = currentState?.routing_active && currentState.network_service === service && actualBefore.url === currentState.pac_url;
-  const priorAutoProxy = priorAutoProxyOverride ?? (ownedBefore ? currentState.prior_auto_proxy : actualBefore);
+  // A disabled prior is recorded exactly as found, a ProxyFan URL included, so
+  // a restore writes it back. A crashed run's enabled PAC is never turned back on.
+  const priorAutoProxy = priorAutoProxyOverride ?? (ownedBefore ? currentState.prior_auto_proxy
+    : actualBefore.enabled && OWN_PAC_URL.test(actualBefore.url) ? { enabled: false, url: actualBefore.url } : actualBefore);
   if (priorAutoProxy?.unreadable) throw Object.assign(new Error('Cannot snapshot the current PAC configuration; routing was not changed.'), { code: 'ROUTING_SNAPSHOT_FAILED' });
   if (actualBefore.enabled && !ownedBefore && !replaceExisting) throw routingError('ROUTING_CONFLICT', 'Another automatic proxy is enabled. Inspect it first; replacing it requires replace_existing_proxy=true.');
   for (const command of ['-getwebproxy', '-getsecurewebproxy']) {
@@ -284,13 +327,15 @@ async function applyValidatedPacRouting({ domains, networkService, pacPort, prox
     const actual = await getAutoProxyState(service, run);
     if (!actual.enabled || actual.url !== pacUrl) throw routingError('ROUTING_APPLY_FAILED', 'macOS did not apply the requested PAC configuration.');
     await patchState({ routing_phase: 'active' });
-    if (manageLease) pacServer.setLease?.(durationSeconds * 1000, () => clearPacRouting({ pacServer, run }));
+    // The lease fires long after this call: never reuse its signal or deadline.
+    if (manageLease) pacServer.setLease?.(durationSeconds * 1000, () => clearPacRouting({ pacServer, run: rawRun, loadavg, cores,
+      deadline: performance.now() + ROLLBACK_BUDGET_MS }));
     return { networkService: service, pacUrl, domains, fail_open: true, expires_at: new Date(Date.now() + durationSeconds * 1000).toISOString() };
   } catch (error) {
-    try { await clearPacRouting({ pacServer, run }); }
+    try { await clearPacRouting({ pacServer, run: rawRun, loadavg, cores, deadline: performance.now() + ROLLBACK_BUDGET_MS }); }
     catch (cleanup) {
       pacServer.setBody('function FindProxyForURL() { return "DIRECT"; }');
-      error.details = { rollback_error: cleanup.message, recovery_state_retained: true };
+      error.details = { ...error.details, rollback_error: cleanup.message, recovery_state_retained: true };
     }
     throw error;
   }
@@ -298,7 +343,7 @@ async function applyValidatedPacRouting({ domains, networkService, pacPort, prox
 
 export async function clearPacRouting({ pacServer, networkService, recoverStale = false, run = execFileP, loadavg, cores, timeoutCapMs, signal, deadline, verifyRestore = false } = {}) {
   const rawRun = run;
-  run = (_file, args) => routingCommand(rawRun, args, { loadavg, cores, timeoutCapMs, signal, deadline });
+  run = (_file, args) => routingCommand(rawRun, args, { loadavg, cores, timeoutCapMs, signal, deadline, failureCode: 'ROUTING_RESTORE_FAILED' });
   const persisted = await readState();
   if (!persisted?.routing_active) {
     await pacServer?.stop();
@@ -311,22 +356,41 @@ export async function clearPacRouting({ pacServer, networkService, recoverStale 
   if (networkService && networkService !== service) throw new Error('Only the recorded network service can be restored.');
   const current = await getAutoProxyState(service, run);
   if (current.unreadable) throw Object.assign(new Error('Cannot read current PAC settings; recovery state retained.'), { code: 'ROUTING_READ_FAILED' });
+  const prior = persisted.prior_auto_proxy ?? { enabled: false, url: '' };
+  const priorUrl = prior.url ?? '';
+  // macOS cannot clear a PAC URL (it refuses an empty one): with no prior URL
+  // and the flag off, our own PAC URL left behind counts as an empty one.
+  const leftover = actual => !priorUrl && !prior.enabled && !actual.enabled && actual.url === persisted.pac_url;
+  // A restore that sent both commands but died before its state write.
+  const completed = persisted.routing_phase === 'restoring' && current.enabled === Boolean(prior.enabled) &&
+    (current.url === priorUrl || leftover(current));
   // Leave changes made by a VPN, another proxy, or the user alone.
-  const stillOwned = current.url === persisted.pac_url && (current.enabled || persisted.routing_phase === 'applying');
-  if (stillOwned) {
-    const prior = persisted.prior_auto_proxy ?? { enabled: false, url: '' };
-    await run(NETWORKSETUP, ['-setautoproxyurl', service, prior.url ?? '']);
+  const stillOwned = !completed && current.url === persisted.pac_url && (current.enabled || ['applying', 'restoring'].includes(persisted.routing_phase));
+  // A restore that stopped between its two commands left the prior URL with
+  // our enabled flag: finish it rather than report an external change.
+  const unfinished = !completed && !stillOwned && persisted.routing_phase === 'restoring' &&
+    current.url === priorUrl && current.enabled !== Boolean(prior.enabled);
+  let leftoverUrl = completed && leftover(current);
+  if (stillOwned || unfinished) {
+    if (stillOwned) {
+      await patchState({ routing_phase: 'restoring' });
+      // Never send an empty URL: macOS refuses it. The flag alone is switched off.
+      if (priorUrl) await run(NETWORKSETUP, ['-setautoproxyurl', service, priorUrl]);
+    }
     await run(NETWORKSETUP, ['-setautoproxystate', service, prior.enabled ? 'on' : 'off']);
-    if (verifyRestore) {
-      const actual = await getAutoProxyState(service, run);
-      if (actual.unreadable || actual.url !== (prior.url ?? '') || actual.enabled !== Boolean(prior.enabled)) {
+    if (verifyRestore || !priorUrl) {
+      const actual = await getAutoProxyState(service, run).catch(error => { if (verifyRestore) throw error; return { unreadable: error.message }; });
+      // The flag must match the prior, and so must a prior URL; an empty one cannot be cleared.
+      if (verifyRestore && (actual.unreadable || actual.enabled !== Boolean(prior.enabled) || (priorUrl && actual.url !== priorUrl))) {
         throw routingError('ROUTING_RESTORE_FAILED', 'Restored PAC settings could not be verified; recovery state retained.');
       }
+      leftoverUrl = !actual.unreadable && leftover(actual);
     }
   }
   if (pacServer) await pacServer.stop();
   await patchState({ routing_active: false, routing_phase: null, routing_expires_at: null, cleared_at: new Date().toISOString() });
-  return { networkService: service ?? null, status: stillOwned ? 'restored' : 'changed_externally' };
+  return { networkService: service ?? null, status: stillOwned || unfinished || completed ? 'restored' : 'changed_externally',
+    ...(leftoverUrl ? { leftover_url: true } : {}) };
 }
 
 // Persist independently of state.json so reconciliation cannot erase intent.
@@ -353,7 +417,10 @@ export async function rearmRouting({ claims = createRoutingClaimsStore(), contro
     if (!suspension) return;
     try {
       const current = await getAutoProxyState(suspension.network_service, run, { signal, deadline });
-      const restored = current.enabled === suspension.restored_auto_proxy.enabled && current.url === suspension.restored_auto_proxy.url;
+      // After a completed restore, our disabled PAC URL left behind counts as an empty one.
+      const target = suspension.restored_auto_proxy;
+      const restored = current.enabled === target.enabled && (current.url === target.url ||
+        (suspension.phase !== 'pending' && !target.enabled && !target.url && current.url === suspension.pac_url));
       const pendingOwned = suspension.phase === 'pending' && current.enabled && current.url === suspension.pac_url;
       if (current.unreadable || (!restored && !pendingOwned)) {
         await emit('routing_not_rearmed', { reason: 'external_change' }); return;
@@ -411,8 +478,10 @@ export function createRoutingController({ claims, pacServer, proxyPort, pacPort,
     if (timer !== null) clearTimer(timer);
     timer = null;
     if (stopped || !rows.length) return;
-    const delay = Math.max(0, Math.min(...rows.map(c => Date.parse(c.expires_at))) - new Date(now()).getTime());
-    timer = setTimer(() => serialize(async () => { await sweep(); return syncInternal({}, 'expiry'); }).catch(async error => {
+    const expiry = Math.min(...rows.map(c => Date.parse(c.expires_at)));
+    const delay = Math.max(0, expiry - new Date(now()).getTime());
+    // Wait at most LEASE_CHECK_MS, so sleep cannot stretch expiry; re-arm if early.
+    timer = setTimer(() => new Date(now()).getTime() < expiry ? arm(rows) : serialize(async () => { await sweep(); return syncInternal({}, 'expiry'); }).catch(async error => {
       await emit('routing_sync_failed', { code: error.code ?? 'ROUTING_SYNC_FAILED', message: error.message });
       // Keep recovery live after a transient command failure, without a busy loop.
       if (timer !== null) clearTimer(timer);
@@ -421,7 +490,7 @@ export function createRoutingController({ claims, pacServer, proxyPort, pacPort,
         timer = setTimer(() => controller.sync().catch(() => {}), 1000);
         timer?.unref?.();
       }
-    }), delay);
+    }), Math.min(delay, LEASE_CHECK_MS));
     timer?.unref?.();
   }
   async function syncInternal(options = {}, reason = 'sync') {
@@ -438,7 +507,7 @@ export function createRoutingController({ claims, pacServer, proxyPort, pacPort,
         if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) throw routingError('PROXY_NOT_RUNNING', 'Start the proxy before applying routing.');
         signal.throwIfAborted();
         if (state?.routing_active && state.pid !== process.pid) throw routingError('ROUTING_OWNED', 'Routing is owned by another runtime.');
-        if (state?.routing_active && state.network_service === service && pacServer.port != null) {
+        if (state?.routing_active && state.routing_phase === 'active' && state.network_service === service && pacServer.port != null) {
           clearTimeout(pacServer.leaseTimer); pacServer.leaseTimer = null;
           const body = buildPacText(domains, '127.0.0.1', targetPort);
           await fs.writeFile(PAC_FILE, body);
@@ -446,7 +515,8 @@ export function createRoutingController({ claims, pacServer, proxyPort, pacPort,
           pacServer.setBody(body);
           await patchState({ domains, routing_mode: 'claims', routing_expires_at: rows.map(c => c.expires_at).sort()[0] });
         } else {
-          await applyValidatedPacRouting({ ...commandOptions, domains, proxyPort: targetPort, pacPort,
+          await applyValidatedPacRouting({ ...commandOptions, domains, proxyPort: targetPort,
+            pacPort: typeof pacPort === 'function' ? pacPort() : pacPort,
             select: async () => service, replaceExisting: options.replaceExisting, manageLease: false,
             signal, deadline: options.deadline, timeoutCapMs: options.timeoutCapMs, routingMode: 'claims',
             expectedAutoProxy: options.expectedAutoProxy, priorAutoProxyOverride: options.priorAutoProxyOverride });

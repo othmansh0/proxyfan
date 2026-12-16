@@ -15,7 +15,7 @@ The MCP tool registry is the source of truth. Every tool has an input schema, ou
 | Protocols | GraphQL operation parsing and batch matching, gRPC/grpc-web frame metadata, authorized Protobuf decode, and OpenAPI 3.x single-flow/session validation. |
 | WebSockets | Durable bounded connection/message capture, paging, hashes, close state, transcript/snapshot import-export, and offline replay plans. |
 | Apple setup | Host CA trust, Simulator and feature-detected Xcode Preview setup, app restart, watcher, diagnostics, and expiring physical-device onboarding. |
-| App capture | CLI/chat setup defaults to one unmodified Simulator app. Socket owner, bundle path and Simulator process identity gate inspection; other and unknown connections pass through without capture. Mac trust and automatic Simulator imports are opt-in. |
+| App capture | CLI/chat setup defaults to one unmodified Simulator app. Socket owner, bundle path and Simulator process identity gate inspection; other and unknown connections pass through without capture. Mac trust and automatic Simulator imports are opt-in. `stop_app_capture` ends it without stopping the shared proxy; it also ends when its routing duration elapses. |
 | Operations | Authenticated local daemon, exact PAC restoration, reverse proxies, structured diagnostics, persistence health/fail-closed mode, CI, and a headless assertion CLI. |
 | Transform plugins | QuickJS-sandboxed request/response/websocket_offline transforms with a bounded JSON-only manifest, disabled by default, no imports or host APIs. |
 | Capture adapters | Preflight and setup plans for Apple Simulator, physical Apple devices, Android (ADB), Docker, and terminal/environment clients; read-only detection plus inert, human-executed setup plans — no adapter executes a mutation itself. |
@@ -67,7 +67,7 @@ Use `get_protocol_capabilities` when a client needs a machine-readable statement
 - Output: 256 KiB max.
 - Memory: 16 MiB max.
 - Stack: 512 KiB max.
-- Execution time: 50 ms max.
+- Execution time: 50 ms of the transform's own CPU time (`timeoutMs`), so a busy Mac does not make a correct transform time out. A 2-second wall-clock limit (`wallTimeoutMs`) stops a transform that stalls the proxy. A `TRANSFORM_TIMEOUT` error reports which limit fired in `details.limit` (`cpu` or `wall`).
 - JSON complexity: 64 levels deep, 100,000 nodes max.
 
 ## Result and data limits

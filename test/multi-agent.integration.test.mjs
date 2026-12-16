@@ -4,27 +4,34 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { scaled } from '../scripts/lib/test-timing.mjs';
+
+// CPU burners only on the stress leg: these assertions are about phases,
+// routing and presence, and burners load every other test on the machine.
+const STRESS = process.env.PROXYFAN_TEST_STRESS === '1';
 
 // Run in a fresh process: src modules capture PROXYFAN_HOME at import time.
 let qualification;
 const qualify = () => qualification ??= runQualification();
 async function runQualification() {
   const home = await mkdtemp(path.join(os.tmpdir(), 'multi-test-'));
-  const child = spawn(process.execPath, ['scripts/qualify-multi-agent.mjs', '--seconds', '1', '--cpu-factor', '1'], { env: { ...process.env, PROXYFAN_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
-  let output = '';
-  child.stdout.on('data', b => { output += b; });
-  child.stderr.on('data', b => { output += b; });
-  const timer = setTimeout(() => child.kill('SIGTERM'), 85000);
+  const child = spawn(process.execPath, ['scripts/qualify-multi-agent.mjs', '--seconds', '1', '--cpu-factor', STRESS ? '1' : '0'], { env: { ...process.env, PROXYFAN_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '', stderr = '';
+  child.stdout.on('data', b => { stdout += b; });
+  child.stderr.on('data', b => { stderr += b; });
+  const timer = setTimeout(() => child.kill('SIGTERM'), scaled(85000));
   try {
     const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
-    assert.equal(code, 0, output);
-    const report = JSON.parse(output.trim());
-    assert.equal(report.passed, true);
+    assert.equal(code, 0, stdout + stderr);
+    // The report is the last stdout line; warnings on stderr must not break parsing.
+    const report = JSON.parse(stdout.trim().split('\n').at(-1));
+    assert.equal(report.passed, true, stderr);
+    assert.equal(report.cpu_children, STRESS ? os.cpus().length : 0);
     return report;
   } finally { clearTimeout(timer); await rm(home, { recursive: true, force: true }); }
 }
 
-test('three real MCP bridges isolate evidence and survive daemon restarts', { timeout: 90000 }, async () => {
+test('three real MCP bridges isolate evidence and survive daemon restarts', { timeout: scaled(90000) }, async () => {
   await qualify();
 });
 
@@ -40,7 +47,7 @@ test('test-only overrides are inert without their explicit gate', () => {
   }
 });
 
-test('union PAC, per-client routing clear, restart re-arm and routing presence cleanup', { timeout: 90000 }, async () => {
+test('union PAC, per-client routing clear, restart re-arm and routing presence cleanup', { timeout: scaled(90000) }, async () => {
   const report = await qualify();
   for (const name of ['union PAC and ownership', 'per-client routing clear', 'hard restart and routing re-arm',
     'external PAC preserved and routing warning', 'presence and guardian']) {

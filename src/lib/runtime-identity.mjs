@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SERVER_VERSION, STATE_DIR } from './config.mjs';
+import { assertRealServiceCommandAllowed } from './state.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 const execFileP = promisify(execFile);
@@ -36,8 +37,33 @@ export async function readRuntimeEvents(source = 'daemon') {
 
 function isEvent(value) { return value && typeof value === 'object' && typeof value.event === 'string'; }
 
+// Newest `startup_failed` at or after `since` (ms) that no later `ready`
+// superseded. Reads only the journal's tail; a torn last line is skipped.
+export async function readLastStartupFailure({ since = 0, stateDir = STATE_DIR } = {}) {
+  let text;
+  try {
+    const handle = await fs.open(path.join(stateDir, 'daemon.events.jsonl'), 'r');
+    try {
+      const { size } = await handle.stat();
+      const length = Math.min(size, 16 * 1024);
+      const { buffer, bytesRead } = await handle.read(Buffer.alloc(length), 0, length, size - length);
+      text = buffer.subarray(0, bytesRead).toString('utf8');
+    } finally { await handle.close(); }
+  } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  for (const line of text.split('\n').reverse()) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (!isEvent(event)) continue;
+    const at = Date.parse(event.at);
+    if (!(at >= since)) return null;
+    if (event.event === 'ready') return null;
+    if (event.event === 'startup_failed') return event;
+  }
+  return null;
+}
+
 // Never interrogate launchd for an unsupervised process (including test runs).
-export async function readLaunchdLastExit({ run = execFileP } = {}) {
+export async function readLaunchdLastExit({ run = (...args) => { assertRealServiceCommandAllowed(); return execFileP(...args); } } = {}) {
   try {
     const { stdout } = await run('/bin/launchctl', ['list', 'dev.proxyfan.daemon'], { timeout: 2000 });
     const match = stdout.match(/"LastExitStatus"\s*=\s*(-?\d+)/);

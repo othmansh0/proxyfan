@@ -64,9 +64,9 @@ export function createGuardian({ read = readState, readPid = readPidFile, handsh
   isAlive = alive, acquire = acquireRuntime, restore = clearPacRouting,
   run = exec, signal = process.kill.bind(process), intent = writeShutdownIntent,
   record = recordRuntimeEvent, log = logLine, now = Date.now, loadavg = os.loadavg, cores = coreCount,
-  unhealthyMs = 30000, killAfterMs = 25000, shouldTerminate = healthTimeoutPolicy,
+  unhealthyMs = 30000, killAfterMs = 25000, shouldTerminate = healthTimeoutPolicy, sleepGapMs = Infinity,
 } = {}) {
-  let failingPid = null, failureSince = null, termination = null;
+  let failingPid = null, failureSince = null, termination = null, lastTickEnd = null;
   let unreachableSince = null, livenessSeen = false, previousFlows = null, lastSlowAt = null;
   const lastFailureEvent = new Map();
   const resetFailure = () => {
@@ -98,16 +98,23 @@ export function createGuardian({ read = readState, readPid = readPidFile, handsh
   });
   const exited = async () => {
     termination.gone = true;
-    await event('restarted_unresponsive_owner', termination.pid, { exit_wait_ms: now() - termination.sigtermAt });
+    await event('restarted_unresponsive_owner', termination.pid, { exit_wait_ms: now() - termination.requestedAt });
     termination = null; resetFailure();
     return { action: 'owner_exited' };
   };
   return async () => {
+    // A gap far beyond the tick interval means the Mac slept. Nothing was
+    // probed meanwhile, so restart the failure windows instead of counting it.
+    if (lastTickEnd !== null && now() - lastTickEnd > sleepGapMs) {
+      resetFailure();
+      // The owner had no awake time to exit: restart the SIGTERM grace.
+      if (termination && !termination.killed && !termination.gone) termination.sigtermAt = now();
+    }
     try {
       // Finish pending termination even if shutdown cleared state or a new owner started.
       if (termination) {
         if (termination.killEventPending) {
-          await event('killed_unresponsive_owner', termination.pid, { exit_wait_ms: now() - termination.sigtermAt });
+          await event('killed_unresponsive_owner', termination.pid, { exit_wait_ms: now() - termination.requestedAt });
           termination.killEventPending = false;
         }
         if (termination.gone || !await step('is_alive', () => isAlive(termination.pid))) return await exited();
@@ -121,7 +128,7 @@ export function createGuardian({ read = readState, readPid = readPidFile, handsh
         if (termination.killed) return { action: 'waiting_for_exit' };
         if (!await send(termination.pid, 'SIGKILL')) { termination.gone = true; return await exited(); }
         termination.killed = true; termination.killEventPending = true;
-        await event('killed_unresponsive_owner', termination.pid, { exit_wait_ms: now() - termination.sigtermAt });
+        await event('killed_unresponsive_owner', termination.pid, { exit_wait_ms: now() - termination.requestedAt });
         termination.killEventPending = false;
         return { action: 'kill_requested' };
       }
@@ -201,7 +208,7 @@ export function createGuardian({ read = readState, readPid = readPidFile, handsh
       const ownership = await verify(state.pid);
       if (ownership === 'unverified') return { action: 'unverified_owner_preserved' };
       if (ownership === 'gone') {
-        termination = { pid: state.pid, sigtermAt: now(), gone: true };
+        termination = { pid: state.pid, sigtermAt: now(), requestedAt: now(), gone: true };
         return await exited();
       }
       await step('intent', () => intent({ targetPid: state.pid, reason: 'guardian_health_timeout', by: 'guardian' }));
@@ -209,13 +216,13 @@ export function createGuardian({ read = readState, readPid = readPidFile, handsh
         heartbeat_age_ms: live?.heartbeat_age_ms ?? null, unreachable_for_ms: unreachableForMs,
         load1, cores: coreTotal, hang_ceiling_ms: hangCeilingMs, probe_timeout_ms: probeTimeoutMs });
       const sent = await send(state.pid, 'SIGTERM');
-      termination = { pid: state.pid, sigtermAt: now(), gone: !sent };
+      termination = { pid: state.pid, sigtermAt: now(), requestedAt: now(), gone: !sent };
       if (!sent) return await exited();
       return { action: 'restart_requested' };
     } catch (error) {
       if (error?.guardianStep) return { action: 'step_failed', step: error.guardianStep };
       await reportFailure('tick', error, now());
       return { action: 'step_failed', step: 'tick' };
-    }
+    } finally { lastTickEnd = now(); }
   };
 }

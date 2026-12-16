@@ -25,9 +25,13 @@ function reinstallCandidate(actual, selected) {
   return !device || simulatorDeviceUdid(actual) === device;
 }
 
+// WebKit's networking process inside a Simulator runtime; the Mac's own is not counted.
+const WEBKIT_NETWORKING = /(?:\.simruntime|\/CoreSimulator)\/.*\/(?:NetworkingExtension\.appex|com\.apple\.WebKit\.Networking(?:\.xpc)?)\//;
+
 export function createAppClassifier({
   appPath, resolveAppPath, verifyProcess = async () => true,
   execute = executeFile, realpath = fs.realpath, maxPending = 128,
+  verifyTtlMs = 5_000, negativeVerifyTtlMs = 2_000, maxVerified = 256, now = Date.now,
 }) {
   let selectedPath = path.resolve(appPath);
   let draining = false;
@@ -35,8 +39,30 @@ export function createAppClassifier({
   const queue = [];
   const counts = { selected: 0, other: 0, unknown: 0 };
   const reasons = {};
+  // `other` connections from WebKit's networking process: web content (Safari,
+  // web views) that app-only capture cannot attribute.
+  let webkitNetworking = 0;
   let lastUnknownAt = null;
   let pathRefreshes = 0;
+  // `simctl spawn` results, keyed by pid and executable path so a reused pid
+  // running another binary is checked again. Runtime (system) apps share one
+  // path across Simulators, so a pid reused by another Simulator's process is
+  // trusted for at most `verifyTtlMs`; a "no" is kept for at most 2 s.
+  // Concurrent connections share one in-flight check; failures are not kept,
+  // so they stay fail-open.
+  const verified = new Map();
+  const verify = (pid, executable) => {
+    const key = `${pid}\0${executable}`;
+    const hit = verified.get(key);
+    if (hit && now() - hit.at < (hit.positive === false ? Math.min(verifyTtlMs, negativeVerifyTtlMs) : verifyTtlMs)) return hit.result;
+    verified.delete(key);
+    while (verified.size && verified.size >= maxVerified) verified.delete(verified.keys().next().value);
+    const entry = { at: Infinity, result: Promise.resolve().then(() => verifyProcess(pid)) };
+    entry.result.then((value) => { entry.at = now(); entry.positive = Boolean(value); },
+      () => { if (verified.get(key) === entry) verified.delete(key); });
+    verified.set(key, entry);
+    return entry.result;
+  };
 
   function finish(job, identity, reason) {
     if (job.queued) { pending -= 1; job.queued = false; }
@@ -51,6 +77,9 @@ export function createAppClassifier({
   async function drain() {
     // Each batch gets a fresh socket snapshot. Do not cache owner/PID decisions
     // across batches: ports and process IDs can be reused after an app exits.
+    // Only the slow process check is cached (see `verify`). Batches wait for
+    // the socket lookup alone: a connection's own classification never holds
+    // up the next batch, so a slow check cannot stall unrelated connections.
     while (queue.length) {
       const batch = queue.splice(0, maxPending);
       const groups = Map.groupBy(batch, (job) => job.socket.localPort);
@@ -64,7 +93,7 @@ export function createAppClassifier({
           for (const job of jobs) finish(job, 'unknown', 'socket_lookup_failed');
           continue;
         }
-        const processes = new Map();
+        const processes = new Map(), webkitPids = new Set();
         let refresh;
         const inspect = async (pid) => {
           try {
@@ -76,18 +105,19 @@ export function createAppClassifier({
             const executable = result.stdout.trim();
             if (!path.isAbsolute(executable)) return 'unknown';
             const actual = await realpath(executable);
+            if (WEBKIT_NETWORKING.test(actual)) webkitPids.add(pid);
             let selected = await realpath(selectedPath).catch(() => null);
             if (selected && path.dirname(actual) === selected) {
               // A user-installed app lives in its own Simulator's container, so
               // the path also proves the device. Runtime (system) apps are shared
               // by every Simulator of that runtime and still need the process check.
               if (simulatorDeviceUdid(selected)) return 'selected';
-              return await verifyProcess(pid) ? 'selected' : 'other';
+              return await verify(pid, actual) ? 'selected' : 'other';
             }
             if (!resolveAppPath || !reinstallCandidate(actual, selected ?? selectedPath)) return 'other';
             // A Simulator reinstall can replace the app container. Re-resolve
             // only after verifying the selected Simulator and bundle process.
-            if (!await verifyProcess(pid)) return 'other';
+            if (!await verify(pid, actual)) return 'other';
             refresh ??= Promise.resolve().then(resolveAppPath).then((value) => {
               selectedPath = path.resolve(value);
               pathRefreshes += 1;
@@ -97,13 +127,15 @@ export function createAppClassifier({
             return path.dirname(actual) === selected ? 'selected' : 'other';
           } catch { return 'unknown'; }
         };
-        await Promise.all(jobs.map(async (job) => {
+        for (const job of jobs) {
           const pid = findConnectionOwner(stdout, job.socket.remotePort, port);
-          if (!pid) { finish(job, 'unknown', 'socket_owner_missing'); return; }
+          if (!pid) { finish(job, 'unknown', 'socket_owner_missing'); continue; }
           if (!processes.has(pid)) processes.set(pid, inspect(pid));
-          const identity = await processes.get(pid);
-          finish(job, identity, 'process_verification_failed');
-        }));
+          void processes.get(pid).then((identity) => {
+            if (identity === 'other' && webkitPids.has(pid)) webkitNetworking += 1;
+            finish(job, identity, 'process_verification_failed');
+          });
+        }
       }
     }
     draining = false;
@@ -125,7 +157,7 @@ export function createAppClassifier({
   });
   classify.status = () => ({
     pending, max_pending: maxPending, connections: { ...counts }, unknown_reasons: { ...reasons },
-    app_path_refreshes: pathRefreshes,
+    app_path_refreshes: pathRefreshes, webkit_networking_count: webkitNetworking,
     coverage: lastUnknownAt && Date.now() - lastUnknownAt < 60_000 ? 'degraded' : counts.selected ? 'observed' : 'unverified',
     last_unknown_at: lastUnknownAt ? new Date(lastUnknownAt).toISOString() : null,
   });

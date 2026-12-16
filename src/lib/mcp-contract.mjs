@@ -82,11 +82,13 @@ const flowDetailSchema = z.looseObject({
   resource_uri: resourceUriSchema.optional(),
 });
 const routingLossReasonSchema = z.enum(['lease_expired', 'daemon_restart', 'external_change', 'guardian_recovery']);
-const routingClaimSchema = z.object({
+// Output-only and open: a claim state or field added later must not turn a
+// committed routing change into an output validation error.
+const routingClaimSchema = z.looseObject({
   claim_id: z.string(), client_id: z.string(), task_id: z.string().nullable(),
   device_udids: z.array(deviceUdidSchema).max(8).optional(),
   domains: z.array(z.string()), expires_at: z.string(),
-  state: z.enum(['active', 'suspended', 'expired']), mine: z.boolean().optional(),
+  state: z.string(), mine: z.boolean().optional(),
 });
 const routingWarningSchema = z.object({
   state: z.enum(['expired', 'suspended']), reason: routingLossReasonSchema,
@@ -94,7 +96,7 @@ const routingWarningSchema = z.object({
 });
 const routingResultSchema = z.looseObject({
   claim: routingClaimSchema.nullable().optional(), routing_union: z.array(z.string()).optional(),
-  routing_status: z.object({ active: z.boolean(), network_service: z.string().nullable(),
+  routing_status: z.looseObject({ active: z.boolean(), network_service: z.string().nullable(),
     union_domains: z.array(z.string()), claims: z.array(routingClaimSchema), last_change: z.unknown().nullable() }).optional(),
   removed_claims: z.array(routingClaimSchema).optional(), removed_other_claims: z.array(routingClaimSchema).optional(),
 });
@@ -120,6 +122,8 @@ const proxyStatusSchema = z.looseObject({
   flows_count: z.number().int().nonnegative().optional(),
   mock_rules_count: z.number().int().nonnegative().optional(),
   simulator_watcher: z.enum(['running', 'stopped']).optional(),
+  recent_operations: z.array(z.looseObject({ tool: z.string(), started_at: z.string(), finished_at: z.string(), ok: z.boolean(),
+    error_code: z.string().nullable(), summary: z.string() })).max(8).optional(),
   persistence_queue_depth: z.number().int().nonnegative().optional(),
   persistence_health: z.looseObject({
     ok: z.boolean(), fail_closed: z.boolean(), failures_total: z.number().int().nonnegative(),
@@ -127,7 +131,8 @@ const proxyStatusSchema = z.looseObject({
   }).optional(),
 });
 const breakpointOwnerSchema = z.object({ client_id: z.string(), task_id: z.string().nullable() });
-const breakpointRecordSchema = z.looseObject({ owner: breakpointOwnerSchema.nullable().optional(), scope: z.enum(['mine', 'all']).optional() });
+const breakpointRecordSchema = z.looseObject({ owner: z.union([breakpointOwnerSchema, z.object({ mine: z.literal(false) })]).nullable().optional(),
+  scope: z.enum(['mine', 'all']).optional(), mine: z.boolean().optional() });
 const breakpointStatusSchema = z.looseObject({ skipped_out_of_scope: z.number().int().nonnegative() });
 const ruleOwnerSchema = z.union([breakpointOwnerSchema, z.object({ mine: z.literal(false) })]);
 const ruleSchema = z.looseObject({
@@ -148,13 +153,16 @@ const diagnosticsSchema = z.looseObject({
   persistence_health: z.unknown().optional(),
 });
 
+// A committed mutation whose result could not be returned (see registerMcpTools).
+const resultUnavailableSchema = z.object({ completed: z.literal(true), result_unavailable: z.literal(true) });
+
 function toolResultSchema(dataSchema = z.looseObject({})) {
   // Keep top-level legacy aliases pass-through while validating the canonical
   // `data` payload used by current clients.
   return z.looseObject({
     schema_version: z.literal(MCP_CONTRACT_VERSION),
     ok: z.boolean(),
-    data: dataSchema.extend({ routing_warning: routingWarningSchema.optional() }).nullable(),
+    data: z.union([dataSchema.extend({ routing_warning: routingWarningSchema.optional() }), resultUnavailableSchema]).nullable(),
     error: errorSchema.nullable(),
     warnings: z.array(z.string()),
     next_actions: z.array(z.string()),
@@ -167,6 +175,8 @@ function toolResultSchema(dataSchema = z.looseObject({})) {
 // New clients should read only the versioned envelope fields.
 export const toolOutputSchema = toolResultSchema();
 
+// A routing restore that failed while app capture ended: ProxyFan code and message.
+const routingCleanupErrorSchema = z.object({ code: z.string(), message: z.string() });
 const leaseStatusSchema = z.object({
   active: z.boolean(), task_id: z.string().nullable(), expires_at: z.string().nullable(),
   owned_resource_count: z.number().int().nonnegative(), other_lease_count: z.number().int().nonnegative(),
@@ -201,10 +211,11 @@ const typedToolOutputSchemas = Object.freeze({
     kept: z.array(z.unknown()), orphaned: z.array(z.unknown()), lease_status: leaseStatusSchema,
     status: z.literal('finished'), task_id: z.string(), removed: z.array(z.unknown()), retained: z.array(z.unknown()),
     lease_released: z.literal(true), capture_continues: z.boolean(), evidence_preserved: z.literal(true),
+    routing_cleanup_error: routingCleanupErrorSchema.optional(),
   })),
   acquire_capture_lease: toolResultSchema(z.looseObject({
     lease_status: leaseStatusSchema,
-    status: z.enum(['acquired', 'renewed']), capture_lease_id: z.string().uuid(),
+    status: z.enum(['acquired', 'renewed', 'adopted']), capture_lease_id: z.string().uuid(),
     task_id: z.string(), expires_at: z.string(),
   })),
   release_capture_lease: toolResultSchema(z.looseObject({
@@ -218,6 +229,14 @@ const typedToolOutputSchemas = Object.freeze({
   start_app_capture: toolResultSchema(z.looseObject({
     status: z.literal('capturing_app'), port: z.number().int().positive(),
     scope: z.looseObject({ mode: z.literal('app'), bundle_id: z.string(), device_id: z.string(), mac_keychain_changed: z.literal(false) }),
+  })),
+  stop_proxy: toolResultSchema(z.looseObject({
+    routing_cleanup_error: routingCleanupErrorSchema.optional(),
+  })),
+  stop_app_capture: toolResultSchema(z.looseObject({
+    status: z.enum(['app_capture_stopped', 'not_active']), proxy_running: z.boolean(), routing: z.looseObject({}),
+    proxy_stopped: z.boolean(), proxy_kept_reason: z.enum(['other_clients_active']).nullable(),
+    routing_cleanup_error: routingCleanupErrorSchema.optional(),
   })),
   get_proxy_status: toolResultSchema(proxyStatusSchema),
   get_flows: toolResultSchema(flowListSchema),
@@ -448,7 +467,7 @@ function tool(name, description, inputSchema = {}, annotations = READ, options =
   if (scopedReads.has(name) || scopedWrites.has(name)) inputSchema = { ...inputSchema,
     scope: z.enum(['mine', 'all']).optional().describe('Identified clients default to mine; legacy clients default to all. All reads are explicitly available.'),
     ...(scopedWrites.has(name) ? { confirm_shared: z.boolean().optional().describe('Required with scope all for shared deletion or retention.') } : {}) };
-  const readData = typedToolOutputSchemas[name]?.shape.data.unwrap() ?? z.looseObject({});
+  const readData = typedToolOutputSchemas[name]?.shape.data.unwrap().options[0] ?? z.looseObject({});
   const scopedOutput = scopedReads.has(name) ? toolResultSchema(readData.extend({
     scope_applied: z.enum(['mine', 'all']), hidden_count: z.number().int().nonnegative(),
   })) : scopedWrites.has(name) ? toolResultSchema(z.looseObject({
@@ -540,10 +559,11 @@ export const MCP_TOOLS = Object.freeze([
     restart_app: z.boolean().optional(),
     tls_passthrough: z.array(z.string().min(1).max(255)).max(256).optional(),
   }, OPEN_MUTATE, { longRunning: true }),
-  tool('stop_proxy', 'Stop the proxy, restore recorded PAC routing, and stop background watchers. Durable captured flows remain available.', { force: z.boolean().optional() }, OPEN_MUTATE, { longRunning: true }),
+  tool('stop_app_capture', 'End app-only capture: restore the Mac PAC, stop the app gateway and resume routing claims. The shared proxy keeps running unless start_app_capture started it. Durable captured flows remain available.', { force: z.boolean().optional() }, OPEN_MUTATE, { longRunning: true }),
+  tool('stop_proxy', 'Stop the shared proxy and everything on it, restore recorded PAC routing, and stop background watchers. To end only app capture, use stop_app_capture. Durable captured flows remain available.', { force: z.boolean().optional() }, OPEN_MUTATE, { longRunning: true }),
   tool('set_proxy_routing', 'Set your agent/task routing claim. PAC serves the union of all active claims; default duration is one hour.', setRoutingSchema, OPEN_MUTATE, { longRunning: true }),
   tool('clear_proxy_routing', 'Clear only your routing claim. Other agents keep routing active. Explicit scope all clears every claim.', { network_service: z.string().optional(), scope: z.enum(['mine', 'all']).optional() }, MUTATE, { longRunning: true }),
-  tool('trust_ca_on_simulators', 'Import the proxy CA on every currently booted iOS Simulator.', {}, ADD, { longRunning: true }),
+  tool('trust_ca_on_simulators', 'Import the proxy CA on every currently booted iOS Simulator. Booted watchOS, tvOS and visionOS Simulators are skipped.', {}, ADD, { longRunning: true }),
   tool('setup_simulator_certificate', 'Preflight Xcode and import the proxy CA on selected Simulators without erasing devices or resetting keychains. Relaunches only bundle_id when given; restart_apps=true without bundle_id relaunches every running app on the targeted Simulators.', {
     force: z.boolean().optional(),
     scope: z.enum(['booted', 'all_available']).optional(),
@@ -555,6 +575,7 @@ export const MCP_TOOLS = Object.freeze([
   }, ADD, { longRunning: true }),
   tool('setup_xcode_preview_certificate', 'Feature-detect Xcode Preview device sets and import the proxy CA. Preview device-set layout is not a stable Apple API. Relaunches only bundle_id when given.', {
     scope: z.enum(['booted', 'all_available']).optional(),
+    device_ids: z.array(z.string().min(1)).max(50).optional(),
     preview_device_set: z.string().optional(),
     developer_dir: z.string().optional(),
     boot_shutdown: z.boolean().optional(),
@@ -575,7 +596,8 @@ export const MCP_TOOLS = Object.freeze([
   }, MUTATE, { longRunning: true }),
   tool('restart_sim_apps', 'Terminate and relaunch one or all running iOS apps on a booted Simulator.', {
     force: z.boolean().optional(),
-    udid: z.string().optional(), bundle_id: z.string().optional(),
+    udid: z.string().optional(), bundle_id: z.string().min(1).max(255).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).optional(),
+    all: z.boolean().optional().describe('Restart every running app on udid, else on your claimed Simulators, else on every booted one. Required when neither udid nor bundle_id is given.'),
   }, MUTATE, { longRunning: true }),
   tool('get_proxy_status', 'Read the current proxy, recording, routing, storage, daemon, and Simulator watcher state; safe first step for troubleshooting.'),
   tool('toggle_recording', 'Enable, disable, or toggle flow recording without stopping proxying.', {
@@ -765,11 +787,12 @@ export const MCP_TOOLS = Object.freeze([
     match_json_body_including: matchJsonBodySchema.optional(),
     match_body_regex: z.string().optional(),
   }, MUTATE),
-  tool('list_pending_breakpoints', 'List currently paused headless breakpoints. Sensitive previews are redacted unless server policy grants sensitive access.', {
+  tool('list_pending_breakpoints', 'List currently paused headless breakpoints. Shows your paused requests by default; hidden_count counts other agents\' and status stays global. Any agent may resolve any breakpoint. Sensitive previews are redacted unless server policy grants sensitive access.', {
     rule_id: z.string().optional(), direction: z.enum(['request', 'response']).optional(),
+    scope: z.enum(['mine', 'all']).optional().describe('Defaults to mine for current clients and all for legacy bridges.'),
     include_sensitive: z.boolean().optional().describe('Include paused request/response previews only when the server grants sensitive access.'),
   }),
-  tool('get_pending_breakpoint', 'Return one paused headless breakpoint; sensitive previews are redacted unless server policy grants access.', {
+  tool('get_pending_breakpoint', 'Return one paused headless breakpoint by ID, including another agent\'s (mine: false); sensitive previews are redacted unless server policy grants access.', {
     breakpoint_id: z.string().min(1),
     include_sensitive: z.boolean().optional().describe('Include paused request/response previews only when the server grants sensitive access.'),
   }),
@@ -783,8 +806,9 @@ export const MCP_TOOLS = Object.freeze([
     breakpoint_id: z.string().min(1), reason: z.string().max(1024).optional(),
     action: z.enum(['continue', 'abort', 'close', 'reset']).optional(),
   }, MUTATE),
-  tool('get_breakpoint_history', 'Return bounded, redacted breakpoint resolution and timeout history.', {
+  tool('get_breakpoint_history', 'Return bounded, redacted breakpoint resolution and timeout history. Shows your breakpoints by default; hidden_count counts other agents\'. limit applies after scoping.', {
     limit: z.number().int().min(0).max(500).optional(), rule_id: z.string().optional(),
+    scope: z.enum(['mine', 'all']).optional().describe('Defaults to mine for current clients and all for legacy bridges.'),
     direction: z.enum(['request', 'response']).optional(),
     outcome: z.enum(['resolved', 'timed_out', 'cancelled', 'closed', 'capacity_exceeded', 'manager_closed', 'skipped_out_of_scope']).optional(),
   }),
@@ -1038,6 +1062,16 @@ export function successToolResult(name, args, value, meta = requestMeta(name, ar
   return { content: [{ type: 'text', text: successSummary(name, data) }], structuredContent };
 }
 
+// The mutation ran; only its result could not be returned. Never an error, so
+// the agent does not repeat a committed change.
+function resultUnavailableToolResult(name, meta, { legacyAliases = true } = {}) {
+  const data = { completed: true, result_unavailable: true };
+  const warning = `${name} completed, but its result could not be returned. Do not repeat it; read the current state with get_proxy_status.`;
+  return { content: [{ type: 'text', text: warning }], structuredContent: {
+    ...(legacyAliases ? data : {}), schema_version: MCP_CONTRACT_VERSION, ok: true, data, error: null,
+    warnings: [warning], next_actions: ['Call get_proxy_status to read the current state.'], meta } };
+}
+
 function successWarnings(name, data) {
   const warnings = Array.isArray(data?.warnings)
     ? data.warnings.map((warning) => typeof warning === 'string'
@@ -1210,7 +1244,9 @@ export function registerMcpTools(mcp, dispatch, { heartbeatMs = 5000, legacyAlia
       }, heartbeatMs) : null;
       heartbeat?.unref?.();
       try {
-        let value = await dispatch(name, args, { signal: extra.signal, request_id: meta.request_id });
+        let value;
+        try {
+          value = await dispatch(name, args, { signal: extra.signal, request_id: meta.request_id });
         if (value && typeof value === 'object' && ['get_flows', 'filter_flows', 'get_flow_detail'].includes(name)) {
           const key = `${name}:${JSON.stringify(args)}`;
           const fingerprint = crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -1221,15 +1257,31 @@ export function registerMcpTools(mcp, dispatch, { heartbeatMs = 5000, legacyAlia
           if (recentReads.size > 32) recentReads.delete(recentReads.keys().next().value);
           if (count >= 3) value = { ...value, next_actions: ['This read returned unchanged data again. Use wait_for_flow for new traffic, or query_flow_json for specific fields.'] };
         }
+        } catch (error) {
+          await sendLog(mcp, 'warning', {
+            event: 'tool_failed', tool: name, request_id: meta.request_id,
+            code: error?.code ?? 'TOOL_FAILED',
+          }, extra.sessionId);
+          return errorToolResult(name, args, error, meta);
+        }
         if (longRunning) await sendProgress(extra, ++progress, `${name} completed`);
         await sendLog(mcp, 'debug', { event: 'tool_completed', tool: name, request_id: meta.request_id }, extra.sessionId);
-        return successToolResult(name, args, value, meta, { legacyAliases });
-      } catch (error) {
-        await sendLog(mcp, 'warning', {
-          event: 'tool_failed', tool: name, request_id: meta.request_id,
-          code: error?.code ?? 'TOOL_FAILED',
-        }, extra.sessionId);
-        return errorToolResult(name, args, error, meta);
+        // Success stays success: building or validating the result of a
+        // committed mutation must not turn it into an error the agent retries.
+        let result;
+        try { result = successToolResult(name, args, value, meta, { legacyAliases }); }
+        catch (error) {
+          if (annotations.readOnlyHint) return errorToolResult(name, args, error, meta);
+          await sendLog(mcp, 'error', { event: 'result_unavailable', tool: name, request_id: meta.request_id }, extra.sessionId);
+          return resultUnavailableToolResult(name, meta, { legacyAliases });
+        }
+        const checked = annotations.readOnlyHint ? null : outputSchema.safeParse(result.structuredContent);
+        if (checked && !checked.success) {
+          await sendLog(mcp, 'error', { event: 'output_schema_mismatch', tool: name, request_id: meta.request_id,
+            paths: checked.error.issues.slice(0, 8).map(issue => issue.path.join('.')) }, extra.sessionId);
+          return resultUnavailableToolResult(name, meta, { legacyAliases });
+        }
+        return result;
       } finally {
         clearInterval(heartbeat);
       }
@@ -1243,7 +1295,7 @@ const MCP_WORKFLOW_PROMPTS = Object.freeze([
     title: 'Set up capture with friendly questions',
     description: 'Choose a simulator and app with app-only capture by default; broader scopes require an explicit choice.',
     argsSchema: {},
-    message: () => 'Help me set up ProxyFan. Ask short, friendly questions using the chat client question controls if available. Reuse choices already provided. Start with list_simulator_apps to find booted simulators, then list_simulator_apps with the selected udid to show installed apps. Ask which simulator and app to track, and how long routing should stay enabled (60 minutes by default, maximum 1440). Default to app-only capture without changing app code. Do not ask for API domains in app-only mode. Explain that only app-attributed HTTP(S) connections can be inspected; unknown/background-helper connections pass through without capture, and localhost APIs need a scoped reverse proxy. Explain that Mac proxy routing uses a local gateway but Mac Keychain trust is not requested; simulator certificate trust applies only to the selected device. Show a brief summary and obtain confirmation before changing routing or replacing an existing capture. Acquire a task capture lease before shared mutations. Reuse an existing capture for the same app; stop_proxy only when deliberately replacing a different target. Call start_app_capture with the selected udid, bundle_id and duration_seconds. Call finish_capture_task when done; keep_resources=true deliberately retains QA fixtures. Verify actual app traffic and isolation from an unselected client. If the user explicitly chooses selected API domains or all Mac traffic, explain the broader scope, ask which APIs for domain mode, and use setup_host_certificate only when that broader mode requires it. Never ask for a Mac password in chat or terminal; native certificate explanation and macOS authentication handle approval. Never claim that an app filter is isolation or that TLS pinning/background helpers are universally supported.',
+    message: () => 'Help me set up ProxyFan. Ask short, friendly questions using the chat client question controls if available. Reuse choices already provided. Start with list_simulator_apps to find booted simulators, then list_simulator_apps with the selected udid to show installed apps. Ask which simulator and app to track, and how long routing should stay enabled (60 minutes by default, maximum 1440). Default to app-only capture without changing app code. Do not ask for API domains in app-only mode. Explain that only app-attributed HTTP(S) connections can be inspected; unknown/background-helper connections pass through without capture, and localhost APIs need a scoped reverse proxy. Explain that Mac proxy routing uses a local gateway but Mac Keychain trust is not requested; simulator certificate trust applies only to the selected device. Show a brief summary and obtain confirmation before changing routing or replacing an existing capture. Acquire a task capture lease before shared mutations. Reuse an existing capture for the same app; stop_app_capture only when deliberately replacing a different target. Call start_app_capture with the selected udid, bundle_id and duration_seconds. Call finish_capture_task when done (it also ends the app capture this task started); keep_resources=true deliberately retains QA fixtures. Verify actual app traffic and isolation from an unselected client. If the user explicitly chooses selected API domains or all Mac traffic, explain the broader scope, ask which APIs for domain mode, and use setup_host_certificate only when that broader mode requires it. Never ask for a Mac password in chat or terminal; native certificate explanation and macOS authentication handle approval. Never claim that an app filter is isolation or that TLS pinning/background helpers are universally supported.',
   }),
   Object.freeze({
     name: 'debug-ios-api',
