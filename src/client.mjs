@@ -26,22 +26,24 @@ let closing = false;
 let stopMonitor = () => {};
 const subscriptions = registerMcpResourceSubscriptions(mcp);
 const dispatch = rememberCaptureLease(async (tool, args, context = {}) => {
-  if (['get_started', 'acquire_capture_lease', 'finish_capture_task'].includes(tool) && args?.task_id !== undefined) {
-    client.task_id = normalizeTaskId(args.task_id);
-  }
+  // Task id per call: an explicit task_id labels only this call. The bridge's
+  // default task is set by a lease and cleared when that task ends.
+  const caller = { ...client, task_id: normalizeTaskId(args?.task_id) ?? client.task_id };
   if (tool === 'search_docs') return searchHelp(args.query, args.limit);
   if (tool === 'list_setup_workflows') return setupWorkflows();
   const handshake = await readiness.waitForReady({ timeoutMs: tool === 'get_started' ? (await readHandshake() ? 3000 : 0) : 15_000, signal: context.signal });
   if (handshake) heartbeat.contact(handshake);
   if (tool === 'get_started') {
     let status = null;
-    if (handshake) try { status = await callDaemon({ ...handshake, client, tool: 'get_proxy_status', timeoutMs: 5000, signal: context.signal }); heartbeat.contact(handshake); } catch { /* actionable recovery help */ }
+    if (handshake) try { status = await callDaemon({ ...handshake, client: caller, tool: 'get_proxy_status', timeoutMs: 5000, signal: context.signal }); heartbeat.contact(handshake); } catch { /* actionable recovery help */ }
     return gettingStarted(args, status, { daemonReachable: Boolean(handshake) });
   }
   if (!handshake) throw Object.assign(new Error('The shared daemon is unavailable. This MCP bridge remains connected; use get_started or search_docs for recovery.'), {
     code: 'DAEMON_UNAVAILABLE', retryable: true, recovery: ['Run proxyfan status and inspect its daemon log.', 'Retry after recovery; no MCP restart is needed.'],
   });
-  const result = await callDaemon({ ...handshake, client, tool, args, signal: context.signal });
+  const result = await callDaemon({ ...handshake, client: caller, tool, args, signal: context.signal });
+  if (tool === 'acquire_capture_lease') client.task_id = normalizeTaskId(result?.task_id) ?? caller.task_id;
+  if (['finish_capture_task', 'release_capture_lease'].includes(tool) && client.task_id === caller.task_id) client.task_id = null;
   heartbeat.contact(handshake);
   if (!/^get_|^list_|^search_|^wait_/.test(tool)) void subscriptions.notifyStatus().catch(() => {});
   const flowId = result?.flow?.id ?? result?.flow_id ?? result?.id;
