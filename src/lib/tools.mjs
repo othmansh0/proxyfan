@@ -858,9 +858,14 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   }
 
   async function setup_xcode_preview_certificate(args = {}) {
+    // Same guard as setup_simulator_certificate: never boot every preview device.
+    if (args.boot_shutdown && !args.device_ids?.length) throw Object.assign(new Error('boot_shutdown=true requires explicit device_ids.'), {
+      code: 'DEVICE_IDS_REQUIRED', retryable: false, recovery: ['Pass the UDIDs to boot in device_ids, or omit boot_shutdown.'],
+    });
     return setupXcodePreviewCertificate({
       cert_path: await activeCaCertificate(),
       scope: args.scope ?? 'booted',
+      device_ids: args.device_ids?.length ? args.device_ids : undefined,
       preview_device_set: args.preview_device_set,
       developer_dir: args.developer_dir,
       boot_shutdown: args.boot_shutdown ?? false,
@@ -1039,7 +1044,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       code: 'RESTART_TARGET_REQUIRED', retryable: false,
       recovery: ['Pass bundle_id for the app under test, udid for one Simulator, or all: true to restart everything deliberately.'],
     });
-    return restartForCaller(args, context);
+    const result = await restartForCaller(args, context);
+    // The single-report path returns skipped as a string; report one entry per skipped target, as the merged path does.
+    return { ...result, skipped: Array.isArray(result.skipped) ? result.skipped
+      : result.skipped ? [{ ...(args.udid ? { udid: args.udid } : {}), reason: result.skipped }] : [] };
   }
 
   async function presenceLost(client) {

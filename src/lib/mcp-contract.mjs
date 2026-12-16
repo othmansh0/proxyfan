@@ -559,6 +559,7 @@ export const MCP_TOOLS = Object.freeze([
   }, ADD, { longRunning: true }),
   tool('setup_xcode_preview_certificate', 'Feature-detect Xcode Preview device sets and import the proxy CA. Preview device-set layout is not a stable Apple API. Relaunches only bundle_id when given.', {
     scope: z.enum(['booted', 'all_available']).optional(),
+    device_ids: z.array(z.string().min(1)).max(50).optional(),
     preview_device_set: z.string().optional(),
     developer_dir: z.string().optional(),
     boot_shutdown: z.boolean().optional(),
