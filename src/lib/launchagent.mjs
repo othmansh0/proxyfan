@@ -171,15 +171,36 @@ export async function waitForDaemonReady({ previousToken, timeoutMs = 90_000,
   throw Object.assign(new Error(`LaunchAgent was loaded but did not become ready. Check ${path.join(LOG_DIR, 'daemon.err.log')} and run proxyfan status.`), { code: 'DAEMON_STARTUP_TIMEOUT' });
 }
 
-export async function uninstallLaunchAgent() {
+// Takes the install lock, confirms each bootout with `launchctl print` and keeps
+// the plist of a job that is still loaded, so running uninstall again can retry.
+export async function uninstallLaunchAgent({ plistDir = PLIST_DIR, stateDir = STATE_DIR, uid = process.getuid(),
+  run = (args) => realLaunchctl(args, LAUNCHCTL_OPTIONS) } = {}) {
+  const services = [GUARDIAN_LABEL, LABEL, ...LEGACY_SERVICE_LABELS.toReversed()]
+    .map((label) => ({ label, plistPath: path.join(plistDir, `${label}.plist`) }));
   const removed = [];
-  for (const plistPath of [GUARDIAN_PLIST_PATH, PLIST_PATH, ...legacyServices().reverse().map((service) => service.plistPath)]) {
-    if (!existsSync(plistPath)) continue;
-    assertServiceFileAllowed(plistPath);
-    try { await realLaunchctl(['bootout', `gui/${process.getuid()}`, plistPath], LAUNCHCTL_OPTIONS); } catch { /* may not be loaded */ }
-    try { await fs.unlink(plistPath); removed.push(plistPath); } catch { /* ignore */ }
+  const stillLoaded = [];
+  const failed = [];
+  if (!services.some((service) => existsSync(service.plistPath))) return { removed: false, reason: 'not installed', plistPaths: removed, still_loaded: stillLoaded, failed };
+  let release = null;
+  try { release = await lockfile.lock(path.join(stateDir, 'install'), { realpath: false, stale: 30_000, update: 5_000 }); }
+  catch (error) {
+    if (error.code === 'ELOCKED') throw Object.assign(new Error('An install is running. Wait for it to finish, then run uninstall again.'), { code: 'INSTALL_IN_PROGRESS' });
+    // No state directory means no install holds the lock; do not create one.
+    if (error.code !== 'ENOENT') throw error;
   }
-  return removed.length ? { removed: true, plistPaths: removed } : { removed: false, reason: 'not installed' };
+  try {
+    for (const { label, plistPath } of services) {
+      if (!existsSync(plistPath)) continue;
+      assertServiceFileAllowed(plistPath);
+      try { await run(['bootout', `gui/${uid}`, plistPath]); } catch { /* confirmed below */ }
+      let loaded = false;
+      try { await run(['print', `gui/${uid}/${label}`]); loaded = true; } catch { /* not loaded */ }
+      if (loaded) { stillLoaded.push(label); continue; }
+      try { await fs.unlink(plistPath); removed.push(plistPath); }
+      catch (error) { if (error.code !== 'ENOENT') failed.push({ plistPath, code: error.code, error: error.message }); }
+    }
+  } finally { await release?.(); }
+  return { removed: removed.length > 0, plistPaths: removed, still_loaded: stillLoaded, failed };
 }
 
 export async function launchAgentStatus() {
