@@ -173,9 +173,9 @@ test('daemon tools apply and serve the configured custom PAC port', async t => {
   await server.start(0); const customPort = server.port; await server.stop();
   const start = server.start.bind(server);
   server.start = port => { assert.equal(port, customPort); return start(port); };
-  const tools = new Function('makeTools', 'engine', 'pacServer', 'clientRegistry', 'args', 'PAC_PORT_DEFAULT',
+  const tools = new Function('makeTools', 'engine', 'pacServer', 'clientRegistry', 'args', 'PAC_PORT_DEFAULT', 'engineDefaults',
     `let tools; ${construction}; return tools;`)(options => makeTools({ ...options, run: f.run, select: async s => s ?? 'Fake', hostCertificateStatus: async () => ({ trusted: true, ok: true }) }),
-    f.engine, server, undefined, { pacPort: customPort, networkService: 'Custom' }, 8081);
+    f.engine, server, undefined, { pacPort: customPort, networkService: 'Custom' }, 8081, undefined);
   t.after(async () => { await tools[INTERNAL_ROUTING_CONTROL].stop(); await server.stop(); });
   await tools.set_proxy_routing({ domains: ['custom.test'] }, a);
   assert.equal(server.port, customPort);
