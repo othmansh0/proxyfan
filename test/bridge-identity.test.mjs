@@ -11,9 +11,9 @@ const { ControlServer } = await import('../src/lib/control.mjs');
 const { CLIENT_ID_HEADER, normalizeClientId } = await import('../src/lib/client-identity.mjs');
 
 for (const entry of [['src/client.mjs'], ['src/server.mjs', '--require-daemon']]) {
-  test(`${entry[0]} forwards stable process and task identity and reuses RPC readiness`, async (t) => {
+  test(`${entry[0]} forwards stable process identity, a per-call task id and reuses RPC readiness`, async (t) => {
     const contexts = [], headers = [];
-    const tools = Object.fromEntries(['get_started', 'get_proxy_status', 'acquire_capture_lease', 'finish_capture_task'].map((name) =>
+    const tools = Object.fromEntries(['get_started', 'get_proxy_status', 'acquire_capture_lease', 'set_proxy_routing', 'finish_capture_task'].map((name) =>
       [name, async (_args, context) => {
         contexts.push({ name, client_id: context.client_id, task_id: context.task_id });
         return { status: name === 'finish_capture_task' ? 'finished' : 'acquired', task_id: context.task_id,
@@ -29,12 +29,15 @@ for (const entry of [['src/client.mjs'], ['src/server.mjs', '--require-daemon']]
     control.server.on('request', (req) => { if (req.url === '/health') probes++; headers.push(req.headers[CLIENT_ID_HEADER]); });
     await client.connect(new StdioClientTransport({ command: process.execPath, args: entry,
       cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env }, stderr: 'pipe' }));
+    // get_started labels only its own status read; a lease sets the bridge's
+    // task until it is finished.
     for (const [name, args] of [['get_started', { task_id: 'onboarding' }], ['get_proxy_status', {}],
-      ['acquire_capture_lease', { task_id: 'capture' }], ['finish_capture_task', {}], ['get_proxy_status', {}]]) {
+      ['acquire_capture_lease', { task_id: 'capture' }], ['set_proxy_routing', { domains: ['api.example.test'] }], ['get_started', { task_id: 'other' }],
+      ['set_proxy_routing', { domains: ['api.example.test'] }], ['finish_capture_task', {}], ['get_proxy_status', {}]]) {
       const result = await client.callTool({ name, arguments: args });
       assert.equal(result.isError, undefined, JSON.stringify({ name, result }));
     }
-    assert.deepEqual(contexts.map((item) => item.task_id), ['onboarding', 'onboarding', 'capture', 'capture', 'capture']);
+    assert.deepEqual(contexts.map((item) => item.task_id), ['onboarding', null, 'capture', 'capture', 'other', 'capture', 'capture', null]);
     assert.ok(normalizeClientId(contexts[0].client_id));
     assert.ok(contexts.every((item) => item.client_id === contexts[0].client_id));
     assert.ok(headers.every((id) => id === contexts[0].client_id));
