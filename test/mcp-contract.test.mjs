@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
 
 import {
   MCP_RESOURCE_URIS, MCP_TOOLS, errorToolResult, registerMcpPrompts, registerMcpResourceSubscriptions, registerMcpResources, registerMcpTools,
@@ -353,4 +354,20 @@ test('routing contracts declare claims, loss reasons and warnings for every tool
   assert.equal(validate('enable_ssl_proxying', { routing: { claim, routing_union: ['a.test'] } }), true);
   assert.equal(validate('start_proxy', { routing: { routing_union: [42] } }), false);
   assert.equal(MCP_TOOLS.find(t => t.name === 'clear_proxy_routing').inputSchema.scope.safeParse('all').success, true);
+});
+
+test('every tool name the docs mention exists in the MCP registry', () => {
+  const names = new Set(MCP_TOOLS.map((tool) => tool.name));
+  // A backticked snake_case word that starts like a tool name (get_, set_, start_ ...) must be a tool.
+  const verbs = new Set([...names].map((name) => name.split('_')[0]));
+  const fields = new Set(['capture_lease_id']); // argument names that share a tool verb
+  const root = new URL('../', import.meta.url);
+  const files = ['README.md', ...readdirSync(new URL('docs/', root)).filter((file) => file.endsWith('.md')).map((file) => `docs/${file}`)];
+  const stale = [];
+  for (const file of files) {
+    for (const [, word] of readFileSync(new URL(file, root), 'utf8').matchAll(/`([a-z]+(?:_[a-z0-9]+)+)`/g)) {
+      if (verbs.has(word.split('_')[0]) && !names.has(word) && !fields.has(word)) stale.push(`${file}: ${word}`);
+    }
+  }
+  assert.deepEqual(stale, []);
 });

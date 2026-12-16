@@ -16,6 +16,13 @@ npx --yes proxyfan@latest init --client claude
 - Reconnect your client after setup. The installer registers a local service. Start capture separately.
 - Boot an iOS Simulator and ask: “Capture this app for 10 minutes. When I tap Refresh, show the failed request and its status.”
 
+If `init` stops, it names the cause and the next command:
+
+- `NODE_TOO_OLD`: install Node 22 or newer and run the same command again.
+- `SQLITE_DRIVER_UNLOADABLE`: the capture database driver does not load. Use Node 22 or newer.
+- `PORT_BUSY`: another program uses port 8080, 8081 or 8082. Stop it, or choose another port: `npx --yes proxyfan@latest init --proxy-port 18080` (also `--pac-port`, `--control-port`).
+- A warning that Node comes from a version manager (nvm, fnm, Volta, asdf, mise or Homebrew) does not stop setup. The service runs through `~/.proxyfan/bin/node`. If you remove that Node version, run `npx --yes proxyfan@latest init --upgrade` again.
+
 [Client setup](https://github.com/othmansh0/proxyfan/blob/develop/docs/CLIENT_SETUP.md) · [iOS Simulator setup](https://github.com/othmansh0/proxyfan/blob/develop/docs/IOS_SIMULATOR_SETUP.md)
 
 ## Capture options
@@ -37,10 +44,11 @@ npx --yes proxyfan@latest init --client claude
 
 | Task | Command |
 | --- | --- |
-| Check the service | `npx --yes proxyfan@latest status` |
+| Check the service (exits 1 when a health check fails) | `npx --yes proxyfan@latest status` |
 | Upgrade after stopping capture | `npx --yes proxyfan@latest init --upgrade --client claude` |
 | Remove the service and keep the CA | `npx --yes proxyfan@latest uninstall --keep-ca` |
 
+- `uninstall` also removes the client entries `init` added. It refuses while capture is running unless you pass `--force`. See [what uninstall removes and keeps](https://github.com/othmansh0/proxyfan/blob/develop/docs/CLIENT_SETUP.md#remove-proxyfan).
 - Captures stay under `~/.proxyfan` by default. ProxyFan redacts recognized credentials before storage and when returning evidence. Review exports before sharing.
 - From a source checkout on macOS, run `npm ci` and `npm run check`.
 
