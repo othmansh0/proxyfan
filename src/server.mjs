@@ -167,7 +167,7 @@ async function runDaemon(args) {
   let releaseRuntime = async () => {}, stopLogMaintenance = () => {};
   let engine, tools, startupResourcesReady = false;
   let presenceTimer;
-  const clientRegistry = createClientRegistry({ onPresenceLost: client => tools[INTERNAL_PRESENCE_LOST](client) });
+  const clientRegistry = createClientRegistry({ sweepIntervalMs: 15000, onPresenceLost: client => tools[INTERNAL_PRESENCE_LOST](client) });
   // Liveness answers from a worker thread so the guardian can tell a slow main
   // loop from a hung process; loop metrics feed /metrics and the liveness body.
   let liveness = null, loopMetrics = null;
@@ -390,7 +390,7 @@ async function runDaemon(args) {
     onHeartbeat: client_id => tools[INTERNAL_ROUTING_CONTROL].renew(client_id, { sync: false }) });
   presenceTimer = setInterval(() => clientRegistry.sweep().catch(error => {
     logLine('daemon', 'presence sweep failed', { error_message: error.message });
-  }), 15000);
+  }), clientRegistry.sweepIntervalMs);
   presenceTimer.unref();
   await writePidFile(process.pid);
   await patchState({ ...await readProcessIdentity(process.pid), control_port: controlPort, daemon_proxy_port: proxyPort, pid: process.pid, runtime_role: 'daemon', runtime_entry: url.fileURLToPath(import.meta.url) });
