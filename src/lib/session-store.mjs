@@ -1140,5 +1140,7 @@ function scopeSql(scope) {
   const grants = scope.app_grants ?? [];
   clauses.push(`(attribution = 'app' AND (owner_client IS NULL${grants.map(() => " OR (owner_client = ? AND COALESCE(owner_task, '') = ? AND device_udid = ?)").join('')}))`);
   for (const grant of grants) params.push(grant.owner_client, grant.owner_task ?? '', grant.device_udid);
+  // Destructive scopes: app-only flows count only when the caller owns them.
+  if (scope.app_owned_only) return { sql: `COALESCE((owner_client = ? OR (COALESCE(attribution, '') <> 'app' AND (${clauses.join(' OR ')}))), 0)`, params: [scope.client_id, ...params] };
   return { sql: `COALESCE((${clauses.join(' OR ')}), 0)`, params };
 }
