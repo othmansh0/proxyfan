@@ -32,6 +32,10 @@ const queues = new Map();
 const emptyStore = () => ({ leases: {}, orphaned_resources: [], retired_leases: {} });
 const RETIRED_LEASE_LIMIT = 64, RETIRED_LEASE_MS = 24 * 60 * 60 * 1000;
 const key = (client, task) => JSON.stringify([client, task]);
+// Client ids that held a task lease before it was taken over by its token: the
+// new holder may read the evidence they recorded for that task.
+const formerClients = (lease, to) => [...new Set([...(lease.former_client_ids ?? []), lease.client_id])]
+  .filter(id => id !== to && id !== 'legacy').slice(-16);
 
 export class CaptureLease {
   // onAdopted({ lease_id, task_id, from_client_id, to_client_id }) runs after a lease moved to a new client id.
@@ -87,7 +91,8 @@ export class CaptureLease {
     data.retired_leases ??= {};
     if (adoptable) {
       data.retired_leases[lease.lease_id] = { client_id: lease.client_id, task_id: lease.task_id,
-        created_at: lease.created_at, retired_at: new Date(this.clock()).toISOString() };
+        created_at: lease.created_at, retired_at: new Date(this.clock()).toISOString(),
+        ...(lease.former_client_ids?.length ? { former_client_ids: lease.former_client_ids } : {}) };
       const ids = Object.keys(data.retired_leases);
       for (const id of ids.slice(0, Math.max(0, ids.length - RETIRED_LEASE_LIMIT))) delete data.retired_leases[id];
     }
@@ -106,7 +111,8 @@ export class CaptureLease {
     });
     delete data.retired_leases[capture_lease_id];
     data.leases[key(client_id, task_id)] = { lease_id: capture_lease_id, client_id, task_id, created_at: retired.created_at,
-      ttl_seconds, expires_at: new Date(this.clock() + ttl_seconds * 1000).toISOString(), resources };
+      ttl_seconds, expires_at: new Date(this.clock() + ttl_seconds * 1000).toISOString(), resources,
+      former_client_ids: formerClients(retired, client_id) };
     return retired;
   }
 
@@ -156,6 +162,20 @@ export class CaptureLease {
 
   summary(context = {}) { return this.mutate(data => this.status(null, context, data)); }
 
+  // Read-only, for scoped evidence reads: the { owner_client, owner_task }
+  // pairs of earlier holders of the unexpired leases this client holds. Waits
+  // for queued mutations, writes nothing and does not run expiry. A missing
+  // file means no leases: load() would write it, and a lease migrated into it
+  // has no earlier holders.
+  async heldTaskGrants(clientId) {
+    await (queues.get(this.file) ?? Promise.resolve());
+    let data;
+    try { data = JSON.parse(await fs.readFile(this.file, 'utf8')); }
+    catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+    return Object.values(data.leases ?? {}).filter(l => l.client_id === clientId && Date.parse(l.expires_at) > this.clock())
+      .flatMap(l => (l.former_client_ids ?? []).map(owner_client => ({ owner_client, owner_task: l.task_id })));
+  }
+
   assert(leaseId, context = {}, resources = [], taskId) {
     return this.mutate(data => {
       const lease = this.find(data, { capture_lease_id: leaseId, task_id: taskId }, context);
@@ -189,7 +209,7 @@ export class CaptureLease {
         throw leaseError('CAPTURE_OWNED', 'This task lease belongs to another live client. Wait for its presence to expire, then acquire again with the same capture_lease_id.', this.status(null, context, data));
       }
       delete data.leases[key(held.client_id, task_id)];
-      data.leases[id] = { ...held, client_id };
+      data.leases[id] = { ...held, client_id, former_client_ids: formerClients(held, client_id) };
       adopted = { lease_id: held.lease_id, task_id, from_client_id: held.client_id, to_client_id: client_id };
     };
     const result = await this.mutate(async data => {
@@ -207,7 +227,8 @@ export class CaptureLease {
       if (!current && Object.keys(data.leases).length >= 256) throw Object.assign(new Error('At most 256 task leases are allowed.'), { code: 'TASK_LEASE_LIMIT' });
       const lease = { lease_id: current?.lease_id ?? crypto.randomUUID(), client_id, task_id,
         created_at: current?.created_at ?? new Date(this.clock()).toISOString(), ttl_seconds,
-        expires_at: new Date(this.clock() + ttl_seconds * 1000).toISOString(), resources: current?.resources ?? [] };
+        expires_at: new Date(this.clock() + ttl_seconds * 1000).toISOString(), resources: current?.resources ?? [],
+        ...(current?.former_client_ids?.length ? { former_client_ids: current.former_client_ids } : {}) };
       data.leases[id] = lease;
       return { status: adopted ? 'adopted' : current ? 'renewed' : 'acquired', capture_lease_id: lease.lease_id, task_id,
         expires_at: lease.expires_at, lease_status: this.status(null, { client_id, task_id }, data),

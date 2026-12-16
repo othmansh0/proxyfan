@@ -337,6 +337,9 @@ export class ProxyEngine {
       // same peer port. Keep the outer TCP socket: its owner lookup is already
       // running, and a fresh socket object would lose the first request's device.
       const outer = this.captureSockets.get(socket.remotePort);
+      // mockttp also re-emits the same socket for each layer (CONNECT, protocol
+      // sniffing): it is already tracked, so add no second close listener.
+      if (outer === socket) return;
       if (outer && outer !== socket && !outer.destroyed) return;
       this.captureSockets.set(socket.remotePort, socket);
       try { this.deviceResolver(socket); } catch { increment('proxy.attribution_degraded'); }

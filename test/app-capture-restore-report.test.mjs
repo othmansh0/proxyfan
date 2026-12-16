@@ -39,15 +39,15 @@ function fakeNetwork(initial = { enabled: false, url: '' }) {
   return { run, actual, faults, calls };
 }
 
-const appOps = (attribution = {}) => ({
+const appOps = (attribution = {}, identity = 'other') => ({
   resolveApplication: async ({ bundle_id }) => ({ device: { udid: UDID, name: 'Fake iPhone' }, developerDir: '/fake', appPath: '/fake/Selected.app', bundle_id }),
   trustDevices: async () => ({ ok: true, trusted: [{ udid: UDID, name: 'Fake iPhone' }], failed: [], results: [] }),
   verifyCertificate: async () => ({ ok: true, system_tls_verified: true }),
   restartApp: async () => ({ restarted: [], failed: [] }),
-  createClassifier: () => Object.assign(async () => 'other', { status: () => ({ coverage: 'unverified', ...attribution }) }),
+  createClassifier: () => Object.assign(async () => identity, { status: () => ({ coverage: 'unverified', ...attribution }) }),
 });
 
-async function fixture(t, { network = fakeNetwork(), attribution } = {}) {
+async function fixture(t, { network = fakeNetwork(), attribution, identity } = {}) {
   await clearState();
   await fs.rm(path.join(STATE_DIR, 'routing-claims.json'), { force: true });
   await fs.rm(path.join(STATE_DIR, 'leases.json'), { force: true });
@@ -58,7 +58,7 @@ async function fixture(t, { network = fakeNetwork(), attribution } = {}) {
   const pac = new PacServer();
   const tools = makeTools({ engine, pacServer: pac, mode: 'daemon', run: network.run, select: async () => 'Fake', pacPort: 0,
     setTimer: () => 1, clearTimer: () => {}, clientRegistry: { isAlive: id => id === owner.client_id, list: () => [] },
-    hostCertificateStatus: async () => ({ trusted: true, ok: true }), appCaptureOps: appOps(attribution) });
+    hostCertificateStatus: async () => ({ trusted: true, ok: true }), appCaptureOps: appOps(attribution, identity) });
   t.after(async () => {
     await tools.stop_proxy({ force: true }, owner).catch(() => {});
     await tools[INTERNAL_ROUTING_CONTROL].stop();
@@ -151,4 +151,63 @@ test('diagnose_ios_capture has no web-content warning without WebKit connections
   f.engine.caCertPath = path.join(STATE_DIR, 'absent-ca', 'cert.pem');
   const report = await f.tools.diagnose_ios_capture({});
   assert.equal(report.findings.some(x => x.code === 'WEB_CONTENT_NOT_ATTRIBUTED'), false);
+});
+
+// On a real Simulator, Safari's WebKit connections fail the socket owner check
+// (socket_owner_missing) and never reach the WebKit path check.
+async function unattributedConnection(f) {
+  const { port } = (await f.tools.diagnose_ios_capture({})).app_gateway;
+  const net = await import('node:net');
+  // CONNECT to a closed local port: the gateway classifies the client, then the local connect fails.
+  await new Promise(resolve => {
+    const socket = net.connect(port, '127.0.0.1', () => socket.write('CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n'));
+    socket.on('error', resolve); socket.on('close', resolve);
+  });
+}
+
+test('diagnose_ios_capture warns about web content when Safari is captured and the gateway saw an unattributed connection', async t => {
+  const f = await fixture(t, { attribution: { webkit_networking_count: 0 }, identity: 'unknown' });
+  await start(f, { bundle_id: 'com.apple.mobilesafari' });
+  f.engine.caCertPath = path.join(STATE_DIR, 'absent-ca', 'cert.pem');
+  assert.equal((await f.tools.diagnose_ios_capture({})).findings.some(x => x.code === 'WEB_CONTENT_NOT_ATTRIBUTED'), false, 'no unattributed connection yet');
+  await unattributedConnection(f);
+  const report = await f.tools.diagnose_ios_capture({});
+  assert.equal(report.app_gateway.connections.unknown, 1);
+  const item = report.findings.find(x => x.code === 'WEB_CONTENT_NOT_ATTRIBUTED');
+  assert.ok(item, JSON.stringify(report.findings.map(x => x.code)));
+  assert.equal(item.severity, 'warning');
+  assert.equal(item.details.unattributed_connections, 1);
+  assert.match(item.message, /set_proxy_routing/);
+});
+
+test('diagnose_ios_capture has no web-content warning for another app with unattributed connections and no WebKit connections', async t => {
+  const f = await fixture(t, { attribution: { webkit_networking_count: 0, coverage: 'degraded' }, identity: 'unknown' });
+  await start(f);
+  f.engine.caCertPath = path.join(STATE_DIR, 'absent-ca', 'cert.pem');
+  await unattributedConnection(f);
+  const report = await f.tools.diagnose_ios_capture({});
+  assert.equal(report.app_gateway.connections.unknown, 1);
+  assert.equal(report.findings.some(x => x.code === 'WEB_CONTENT_NOT_ATTRIBUTED'), false);
+  // The degraded-coverage finding explains where web content shown by an app goes.
+  const degraded = report.findings.find(x => x.code === 'APP_ATTRIBUTION_DEGRADED');
+  assert.match(degraded.message, /WKWebView/);
+  assert.match(degraded.message, /set_proxy_routing/);
+});
+
+test('stop_proxy reports a failed routing restore as { code, message } with a warning, like stop_app_capture', async t => {
+  const f = await fixture(t, { network: fakeNetwork({ enabled: false, url: 'http://corp.example/proxy.pac' }) });
+  await start(f);
+  f.net.faults['-setautoproxystate off'] = service => { throw emptyPacUrlError(service); };
+  const stopped = await f.tools.stop_proxy({}, owner);
+  assert.equal(stopped.status, 'stopped_with_routing_warning');
+  assert.equal(stopped.routing_cleanup_error?.code, 'ROUTING_RESTORE_FAILED');
+  assert.match(stopped.routing_cleanup_error.message, /networksetup/);
+  assert.ok(stopped.warnings?.some(w => /routing restore failed/i.test(w)), JSON.stringify(stopped.warnings));
+  assert.equal(schemaOk('stop_proxy', stopped), true);
+  assert.equal(MCP_TOOLS.find(tool => tool.name === 'stop_proxy').outputSchema
+    .safeParse(successToolResult('stop_proxy', {}, { ...stopped, routing_cleanup_error: 'bare string' }).structuredContent).success, false,
+    'the contract declares the { code, message } shape');
+  assert.deepEqual(successToolResult('stop_proxy', {}, stopped).structuredContent.warnings, stopped.warnings);
+  // The state file keeps the plain message for recovery.
+  assert.equal((await readState()).cleanup_error, stopped.routing_cleanup_error.message);
 });

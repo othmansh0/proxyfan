@@ -169,9 +169,13 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     const app_grants = mode === 'mine' ? await appCaptureGrants(client_id) : [];
     const appVisible = flow => flow.attribution === 'app' && (flow.owner_client == null || app_grants.some(g => g.owner_client === flow.owner_client
       && (g.owner_task ?? null) === (flow.owner_task ?? null) && g.device_udid === flow.device_udid));
+    // A task taken over by its lease token: the evidence its earlier holders
+    // recorded for it is the caller's while the caller holds that lease.
+    const task_grants = mode === 'mine' && client_id !== LEGACY_CLIENT_ID ? await captureLease.heldTaskGrants(client_id) : [];
+    const taskGranted = flow => task_grants.some(g => g.owner_client === flow.owner_client && g.owner_task === flow.owner_task);
     const domains = [...new Set(rows.flatMap(c => c.domains))];
     const hosts = domains.map(d => new RegExp('^' + d.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.') + '$', 'i'));
-    return { mode, client_id, devices, domains, app_grants, predicate: flow => mode === 'all' || flow.owner_client === client_id ||
+    return { mode, client_id, devices, domains, app_grants, task_grants, taskGranted, predicate: flow => mode === 'all' || flow.owner_client === client_id || taskGranted(flow) ||
       devices.includes(flow.device_udid) || appVisible(flow) || ((!flow.attribution || ['unknown', 'ambiguous'].includes(flow.attribution)) && hosts.some(re => re.test(flow.request?.hostname ?? safeHostname(flow.request?.url) ?? ''))) };
   }
   const scopeMeta = (scope, hidden_count = 0) => ({ scope_applied: scope.mode, hidden_count });
@@ -865,7 +869,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     await routingController().stop();
     let routingCleanupError = null;
     try { await clearPacRouting({ pacServer, run }); }
-    catch (error) { routingCleanupError = error?.message ?? String(error); await neutralizeRouting(); }
+    catch (error) {
+      routingCleanupError = { code: typeof error?.code === 'string' ? error.code : 'ROUTING_RESTORE_FAILED', message: error?.message ?? String(error) };
+      await neutralizeRouting();
+    }
     try { await appGateway?.stop(); } finally { resetAppCapture(); }
     const out = await engine.stop();
     await stop_sim_watcher();
@@ -875,10 +882,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       proxy_port: null,
       capture_scope: null,
       stopped_at: new Date().toISOString(),
-      ...(routingCleanupError ? { cleanup_error: routingCleanupError } : {}),
+      ...(routingCleanupError ? { cleanup_error: routingCleanupError.message } : {}),
     });
     return routingCleanupError
-      ? { ...out, status: 'stopped_with_routing_warning', routing_cleanup_error: routingCleanupError }
+      ? { ...out, status: 'stopped_with_routing_warning', routing_cleanup_error: routingCleanupError, warnings: [routingCleanupWarning(routingCleanupError)] }
       : out;
   }
 
@@ -1056,9 +1063,14 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     }
     if (checks.host_ca_required && !checks.host_ca_trusted) findings.push(finding('HOST_CA_UNTRUSTED', 'The proxy CA is not trusted in the current macOS login keychain.', 'warning'));
     if (checks.app_capture_coverage_degraded) findings.push(finding('APP_ATTRIBUTION_DEGRADED',
-      'Some socket owners could not be verified and passed through without capture. Inspect attribution reasons; zero persistence drops does not establish complete app coverage.', 'warning', gateway.attribution));
-    if (appScope?.mode === 'app' && gateway?.attribution?.webkit_networking_count > 0) findings.push(finding('WEB_CONTENT_NOT_ATTRIBUTED',
-      'WebKit\'s networking process used the app gateway. Web content (Safari, web views) loads through it and app-only capture cannot attribute it, so it passed through uninspected. Use domain capture (set_proxy_routing) for web content.', 'warning', { count: gateway.attribution.webkit_networking_count }));
+      'Some socket owners could not be verified and passed through without capture. Inspect attribution reasons; zero persistence drops does not establish complete app coverage. Web content shown by an app (Safari, WKWebView) loads through WebKit\'s networking process and shows up as unattributed connections; use set_proxy_routing for web content.', 'warning', gateway.attribution));
+    // On a real Simulator WebKit's sockets usually have no visible owner, so
+    // for Safari any unattributed connection is reported as web content too.
+    const webkitCount = gateway?.attribution?.webkit_networking_count ?? 0;
+    const safariUnknown = appScope?.bundle_id === SAFARI_BUNDLE_ID ? gateway?.connections?.unknown ?? 0 : 0;
+    if (appScope?.mode === 'app' && (webkitCount > 0 || safariUnknown > 0)) findings.push(finding('WEB_CONTENT_NOT_ATTRIBUTED',
+      'Web content (Safari, web views) loads through WebKit\'s networking process, which app-only capture cannot attribute, so its connections passed through uninspected. Use domain capture (set_proxy_routing) for web content.', 'warning',
+      { count: webkitCount, ...(safariUnknown ? { unattributed_connections: safariUnknown } : {}) }));
     if (!checks.simulator_tooling_ready) findings.push(finding(certificate.xcode?.code ?? 'SIMULATOR_TOOLING_UNAVAILABLE', certificate.xcode?.recovery ?? 'Select a full Xcode installation with Command Line Tools.', 'error'));
     if (checks.simulator_tooling_ready && checks.booted_simulators === 0) findings.push(finding('NO_BOOTED_SIMULATOR', 'Boot the target Simulator, then run setup_simulator_certificate.', 'warning'));
     if (tlsFailures.length) findings.push(finding('TLS_HANDSHAKE_FAILURE', 'The client reached the proxy but TLS failed. Check CA trust first, then certificate pinning or a custom trust evaluator.', 'error', { count: tlsFailures.length }));
@@ -1343,7 +1355,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   }
 
   const ownedAppScope = scope => ({ ...scope, app_owned_only: true,
-    predicate: item => item.attribution === 'app' ? item.owner_client === scope.client_id : scope.predicate(item) });
+    predicate: item => item.attribution === 'app' ? item.owner_client === scope.client_id || scope.taskGranted(item) : scope.predicate(item) });
   async function clear_session(args = {}, context = {}) {
     return removeScopedEvidence(args, context, { clear: true });
   }

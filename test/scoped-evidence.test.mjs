@@ -122,3 +122,77 @@ test('exports, analysis and confirmed retention contain only selected evidence',
   assert.equal(result.removed_count, 1); assert.equal(result.kept_other_clients_count, 1);
   assert.deepEqual((await tools.get_flows({ scope: 'all' }, context)).flows.map(f => f.id), ['export-B']);
 });
+
+test('a client that takes over a task by its lease token sees that task\'s earlier flows until it gives the lease up', async t => {
+  const engine = new ProxyEngine({ sessionId: 'adopted-task' });
+  await engine.sessionStore.createSession({ id: engine.sessionId });
+  t.after(() => engine.sessionStore.close());
+  const device = 'BBBBBBBB-1111-2222-3333-444444444444', task = 'verify-adopt';
+  const add = async flow => {
+    const { flow: stored } = await engine.sessionStore.appendFlow({ sessionId: engine.sessionId, flow: { method: 'GET', timestamp: Date.now(),
+      request: { method: 'GET', hostname: 'adopt.test', url: `https://adopt.test/${flow.id}` }, ...flow } });
+    engine.flows.set(stored.id, stored); engine.flowOrder.push(stored.id);
+  };
+  await add({ id: 'a-claim', owner_client: 'adopt-A', owner_task: task, attribution: 'claim' });
+  await add({ id: 'a-app', owner_client: 'adopt-A', owner_task: task, device_udid: device, attribution: 'app' });
+  // Another client that happens to use the same task name is not part of the taken-over task.
+  await add({ id: 'x-same-name', owner_client: 'adopt-X', owner_task: task, attribution: 'claim' });
+  engine.webSocketStore.onRequest({ id: 'a-ws', url: 'wss://adopt.test/socket' }, { owner_client: 'adopt-A', owner_task: task, attribution: 'claim' });
+  const alive = { 'adopt-A': true, 'adopt-B': true, 'adopt-C': true, 'adopt-X': true };
+  const clientRegistry = { list: () => Object.keys(alive).map(client_id => ({ client_id })), isAlive: id => alive[id] === true };
+  const tools = makeTools({ engine, pacServer: new PacServer(), clientRegistry });
+  const A = { client_id: 'adopt-A', task_id: task }, B = { client_id: 'adopt-B', task_id: task }, C = { client_id: 'adopt-C', task_id: task };
+  const lease = await tools.acquire_capture_lease({ task_id: task }, A);
+  alive['adopt-A'] = false; // A's presence lapses
+  assert.equal((await tools.acquire_capture_lease({ task_id: task, capture_lease_id: lease.capture_lease_id }, B)).status, 'adopted');
+  for (const args of [{}, { session_id: engine.sessionId }]) {
+    const page = await tools.get_flows(args, B);
+    assert.deepEqual(page.flows.map(f => f.id).sort(), ['a-app', 'a-claim'], JSON.stringify(args));
+    assert.equal(page.hidden_count, 1, 'only the same-named task of another client stays hidden');
+  }
+  assert.equal((await tools.get_flow_detail({ flow_id: 'a-app', body_mode: 'none' }, B)).id, 'a-app');
+  assert.deepEqual((await tools.list_websocket_connections({}, B)).connections.map(c => c.id), ['a-ws']);
+  assert.equal((await tools.analyze_capture({}, B)).hidden_count, 1);
+  // The stored query binds the task grant beside device and domain grants.
+  const grant = { mode: 'mine', client_id: 'adopt-B', devices: ['CCCCCCCC-0000'], domains: ['none.test'], task_grants: [{ owner_client: 'adopt-A', owner_task: task }] };
+  assert.deepEqual(await engine.sessionStore.countScopedFlows({ sessionId: engine.sessionId, scope: grant }), { total: 3, visible: 2, hidden: 1 });
+  assert.deepEqual(await engine.sessionStore.countScopedFlows({ sessionId: engine.sessionId, scope: { ...grant, app_owned_only: true } }), { total: 3, visible: 2, hidden: 1 });
+  // A client that only names the task, without holding its lease, gets nothing.
+  const naming = await tools.get_flows({}, C);
+  assert.equal(naming.flows.length, 0); assert.equal(naming.hidden_count, 3);
+  await assert.rejects(tools.get_flow_detail({ flow_id: 'a-claim' }, C), { code: 'FLOW_OUT_OF_SCOPE' });
+  // The task's flows count as B's own for a scoped clear; the other client's flow is kept.
+  const cleared = await tools.clear_session({}, B);
+  assert.equal(cleared.removed_count, 2); assert.equal(cleared.kept_other_clients_count, 1);
+  assert.equal(cleared.websocket_connections_cleared, 1);
+  // Once B gives the lease up, the task no longer grants A's flows to B.
+  await add({ id: 'a-later', owner_client: 'adopt-A', owner_task: task, attribution: 'app', device_udid: device });
+  assert.deepEqual((await tools.get_flows({}, B)).flows.map(f => f.id), ['a-later']);
+  await tools.release_capture_lease({ task_id: task }, B);
+  const after = await tools.get_flows({}, B);
+  assert.equal(after.flows.length, 0); assert.equal(after.hidden_count, 2);
+});
+
+test('scoped reads look up held task leases without writing the lease file', async t => {
+  const { STATE_DIR } = await import('../src/lib/state.mjs');
+  const engine = new ProxyEngine({ sessionId: 'lease-read-only' });
+  await engine.sessionStore.createSession({ id: engine.sessionId });
+  t.after(() => engine.sessionStore.close());
+  const alive = { 'ro-A': true, 'ro-B': true };
+  const clientRegistry = { list: () => Object.keys(alive).map(client_id => ({ client_id })), isAlive: id => alive[id] === true };
+  const tools = makeTools({ engine, pacServer: new PacServer(), clientRegistry });
+  const task = 'read-only-task';
+  const lease = await tools.acquire_capture_lease({ task_id: task }, { client_id: 'ro-A', task_id: task });
+  alive['ro-A'] = false;
+  await tools.acquire_capture_lease({ task_id: task, capture_lease_id: lease.capture_lease_id }, { client_id: 'ro-B', task_id: task });
+  const file = path.join(STATE_DIR, 'leases.json');
+  const before = { text: await fs.readFile(file, 'utf8'), mtime: (await fs.stat(file)).mtimeMs };
+  await new Promise(resolve => setTimeout(resolve, 20)); // a rewrite would move the mtime
+  const B = { client_id: 'ro-B', task_id: task };
+  await tools.get_flows({}, B);
+  await tools.analyze_capture({}, B);
+  await tools.list_websocket_connections({}, B);
+  await tools.get_flows({ session_id: engine.sessionId }, B);
+  assert.equal(await fs.readFile(file, 'utf8'), before.text);
+  assert.equal((await fs.stat(file)).mtimeMs, before.mtime);
+});

@@ -230,6 +230,9 @@ const typedToolOutputSchemas = Object.freeze({
     status: z.literal('capturing_app'), port: z.number().int().positive(),
     scope: z.looseObject({ mode: z.literal('app'), bundle_id: z.string(), device_id: z.string(), mac_keychain_changed: z.literal(false) }),
   })),
+  stop_proxy: toolResultSchema(z.looseObject({
+    routing_cleanup_error: routingCleanupErrorSchema.optional(),
+  })),
   stop_app_capture: toolResultSchema(z.looseObject({
     status: z.enum(['app_capture_stopped', 'not_active']), proxy_running: z.boolean(), routing: z.looseObject({}),
     proxy_stopped: z.boolean(), proxy_kept_reason: z.enum(['other_clients_active']).nullable(),
