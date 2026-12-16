@@ -1136,11 +1136,15 @@ function scopeSql(scope) {
     clauses.push(`(attribution IN ('unknown', 'ambiguous') AND (${scope.domains.map(() => 'LOWER(hostname) GLOB ?').join(' OR ')}))`);
     params.push(...scope.domains);
   }
+  // Flows of a task the caller took over by its lease token, app-only flows included.
+  const tasks = scope.task_grants ?? [], taskSql = tasks.map(() => ' OR (owner_client = ? AND owner_task = ?)').join('');
+  const taskParams = tasks.flatMap(grant => [grant.owner_client, grant.owner_task]);
+  if (tasks.length) { clauses.push(taskSql.slice(4)); params.push(...taskParams); }
   // App-only capture flows: shared captures (no owner) and captures the caller joined.
   const grants = scope.app_grants ?? [];
   clauses.push(`(attribution = 'app' AND (owner_client IS NULL${grants.map(() => " OR (owner_client = ? AND COALESCE(owner_task, '') = ? AND device_udid = ?)").join('')}))`);
   for (const grant of grants) params.push(grant.owner_client, grant.owner_task ?? '', grant.device_udid);
   // Destructive scopes: app-only flows count only when the caller owns them.
-  if (scope.app_owned_only) return { sql: `COALESCE((owner_client = ? OR (COALESCE(attribution, '') <> 'app' AND (${clauses.join(' OR ')}))), 0)`, params: [scope.client_id, ...params] };
+  if (scope.app_owned_only) return { sql: `COALESCE((owner_client = ?${taskSql} OR (COALESCE(attribution, '') <> 'app' AND (${clauses.join(' OR ')}))), 0)`, params: [scope.client_id, ...taskParams, ...params] };
   return { sql: `COALESCE((${clauses.join(' OR ')}), 0)`, params };
 }

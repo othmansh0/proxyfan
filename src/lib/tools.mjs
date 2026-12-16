@@ -169,9 +169,15 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     const app_grants = mode === 'mine' ? await appCaptureGrants(client_id) : [];
     const appVisible = flow => flow.attribution === 'app' && (flow.owner_client == null || app_grants.some(g => g.owner_client === flow.owner_client
       && (g.owner_task ?? null) === (flow.owner_task ?? null) && g.device_udid === flow.device_udid));
+    // A task taken over by its lease token: the evidence its earlier holders
+    // recorded for it is the caller's while the caller holds that lease.
+    const task_grants = mode === 'mine' && client_id !== LEGACY_CLIENT_ID ? await captureLease.mutate(data => Object.values(data.leases)
+      .filter(l => l.client_id === client_id && Date.parse(l.expires_at) > now())
+      .flatMap(l => (l.former_client_ids ?? []).map(owner_client => ({ owner_client, owner_task: l.task_id })))) : [];
+    const taskGranted = flow => task_grants.some(g => g.owner_client === flow.owner_client && g.owner_task === flow.owner_task);
     const domains = [...new Set(rows.flatMap(c => c.domains))];
     const hosts = domains.map(d => new RegExp('^' + d.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.') + '$', 'i'));
-    return { mode, client_id, devices, domains, app_grants, predicate: flow => mode === 'all' || flow.owner_client === client_id ||
+    return { mode, client_id, devices, domains, app_grants, task_grants, taskGranted, predicate: flow => mode === 'all' || flow.owner_client === client_id || taskGranted(flow) ||
       devices.includes(flow.device_udid) || appVisible(flow) || ((!flow.attribution || ['unknown', 'ambiguous'].includes(flow.attribution)) && hosts.some(re => re.test(flow.request?.hostname ?? safeHostname(flow.request?.url) ?? ''))) };
   }
   const scopeMeta = (scope, hidden_count = 0) => ({ scope_applied: scope.mode, hidden_count });
@@ -1343,7 +1349,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   }
 
   const ownedAppScope = scope => ({ ...scope, app_owned_only: true,
-    predicate: item => item.attribution === 'app' ? item.owner_client === scope.client_id : scope.predicate(item) });
+    predicate: item => item.attribution === 'app' ? item.owner_client === scope.client_id || scope.taskGranted(item) : scope.predicate(item) });
   async function clear_session(args = {}, context = {}) {
     return removeScopedEvidence(args, context, { clear: true });
   }
