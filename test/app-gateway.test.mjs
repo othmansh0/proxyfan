@@ -90,3 +90,67 @@ test('attribution failure passes HTTP through without capture', async (t) => {
   assert.equal((await request(gateway.port, `http://127.0.0.1:${originPort}/`)).body, 'available');
   assert.equal(gateway.status().connections.unknown, 1);
 });
+
+// Many requests over one keep-alive client connection (Mac apps keep theirs
+// open): no socket collects a close listener per request or per re-emit.
+test('keep-alive traffic through the gateway keeps close listeners bounded and emits no MaxListenersExceededWarning', async (t) => {
+  const warnings = [];
+  const onWarning = (warning) => { if (warning.name === 'MaxListenersExceededWarning') warnings.push(warning); };
+  process.on('warning', onWarning);
+  t.after(() => process.off('warning', onWarning));
+  const origin = http.createServer((_req, res) => res.end('ok'));
+  const originPort = await listen(origin);
+  t.after(() => new Promise((resolve) => origin.close(resolve)));
+  for (const identity of ['selected', 'other']) {
+    const engine = new ProxyEngine({ sessionId: `keepalive-${identity}` });
+    await engine.start({ port: 0 });
+    const gateway = new AppProxyGateway({ proxyPort: engine.port, classify: async () => identity });
+    await gateway.start(0);
+    try {
+      const sequential = async (agent, path, count = 22) => {
+        for (let i = 0; i < count; i++) {
+          await new Promise((resolve, reject) => {
+            const outgoing = http.request({ host: '127.0.0.1', port: gateway.port, path: `${path}${i}`, agent }, (response) => {
+              response.resume(); response.on('end', resolve);
+            });
+            outgoing.on('error', reject); outgoing.end();
+          });
+        }
+      };
+      // Proxy-form HTTP over one keep-alive connection to the gateway.
+      const proxied = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      let client;
+      proxied.createConnection = (options) => client = net.connect(options.port, options.host);
+      await sequential(proxied, `http://127.0.0.1:${originPort}/proxied-`);
+      assert.ok(client.listenerCount('close') <= 4, `${identity}: client socket ${client.listenerCount('close')}`);
+      proxied.destroy();
+      // Plain HTTP inside one CONNECT tunnel, kept alive for every request.
+      const tunnel = net.connect(gateway.port, '127.0.0.1');
+      await once(tunnel, 'connect');
+      tunnel.write(`CONNECT 127.0.0.1:${originPort} HTTP/1.1\r\nHost: 127.0.0.1:${originPort}\r\n\r\n`);
+      await once(tunnel, 'data');
+      const tunnelled = new http.Agent({ keepAlive: true, maxSockets: 1 });
+      tunnelled.createConnection = () => tunnel;
+      const sequentialTunnel = async () => {
+        for (let i = 0; i < 22; i++) {
+          await new Promise((resolve, reject) => {
+            const outgoing = http.request({ host: '127.0.0.1', port: originPort, path: `/tunnelled-${i}`, agent: tunnelled }, (response) => {
+              response.resume(); response.on('end', resolve);
+            });
+            outgoing.on('error', reject); outgoing.end();
+          });
+        }
+      };
+      await sequentialTunnel();
+      for (const socket of [...engine.captureSockets.values(), ...gateway.sockets]) {
+        assert.ok(socket.listenerCount('close') <= 9, `${identity}: ${socket.localPort}->${socket.remotePort} has ${socket.listenerCount('close')} close listeners`);
+      }
+      tunnelled.destroy(); tunnel.destroy();
+    } finally {
+      await gateway.stop({ graceMs: 0 });
+      await engine.stop();
+    }
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(warnings.map((warning) => warning.message), []);
+});
