@@ -110,6 +110,14 @@ export async function unregisterClient(plan, { run = execute } = {}) {
   } finally { await release(); }
 }
 
+// Read-only: the client's current proxyfan entry, or null when it has none.
+export async function readClientEntry(plan, { run = execute } = {}) {
+  if (plan.client === 'json') return null;
+  if (plan.client === 'codex') return codexEntry(plan, SERVER_NAME, run, codexOptions(plan));
+  const config = await readJsonConfig(await resolveConfigPath(plan.config_path));
+  return config.mcpServers?.[SERVER_NAME] ?? null;
+}
+
 async function lockRegistration(target) {
   try { return await lockfile.lock(`${target}.proxyfan-registration`, { realpath: false, retries: { retries: 5, minTimeout: 200 } }); }
   catch (error) {
