@@ -11,7 +11,7 @@ import { promises as fs } from 'node:fs';
 import { existsSync } from 'node:fs';
 
 import { CA_CERT, CA_DIR, ensureCA, rotateCA, removeOwnedMockBody } from './proxy.mjs';
-import { applyPacRouting, clearPacRouting, getAutoProxyState, validateRoutingDomains, createRoutingController, pickActiveNetworkService } from './pac.mjs';
+import { applyPacRouting, clearPacRouting, getAutoProxyState, validateRoutingDomains, createRoutingController, pickActiveNetworkService, armLeaseTimer } from './pac.mjs';
 import { createRoutingClaimsStore, validateDeviceUdids } from './routing-claims.mjs';
 import { LEGACY_CLIENT_ID } from './client-identity.mjs';
 import { gettingStarted, searchHelp, setupWorkflows } from './guidance.mjs';
@@ -88,6 +88,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   hostCertificateStatus = getHostCertificateStatus,
   // Simulator side effects of start_app_capture; tests inject fakes.
   appCaptureOps = {},
+  // Daemon engine options; an engine start that omits an option inherits it.
+  engineDefaults = {},
 }) {
   const appOps = {
     resolveApplication: resolveSimulatorApplication, trustDevices: trustCaOnSimulators,
@@ -119,8 +121,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   engine.breakpointScope = createBreakpointScope({ listClaims: () => claims.listClaims(),
     isAlive: id => id !== LEGACY_CLIENT_ID && Boolean(clientRegistry?.isAlive(id)), now });
   engine.breakpointScope({});
-  async function guardGlobal(args, context, { appCapture = false, routingClaims = true } = {}) {
-    if (args.force === true) return;
+  async function otherLiveClientIds(context, { appCapture = false, routingClaims = true } = {}) {
     // Ending only the app capture re-syncs other clients' claims, so they don't block it.
     const ids = new Set((routingClaims ? await claims.listClaims() : []).filter(c => c.client_id !== owner(context).client_id
       && c.client_id !== LEGACY_CLIENT_ID && clientRegistry?.isAlive(c.client_id)).map(c => c.client_id));
@@ -129,6 +130,11 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (appCapture && (appGateway || appScope) && me !== appOwner?.client_id && !appParticipants.has(me)) {
       for (const id of [appOwner?.client_id, ...appParticipants]) if (id && id !== me && clientRegistry?.isAlive(id)) ids.add(id);
     }
+    return ids;
+  }
+  async function guardGlobal(args, context, { appCapture = false, routingClaims = true } = {}) {
+    if (args.force === true) return;
+    const ids = await otherLiveClientIds(context, { appCapture, routingClaims });
     if (ids.size) throw Object.assign(new Error(`${ids.size} other live client(s) hold routing claims${appCapture && (appGateway || appScope) ? ' or use the app capture' : ''}.`), {
       code: 'OTHER_CLIENTS_ACTIVE', details: { other_clients_active: ids.size }, retryable: false,
       recovery: ['Use your own routing or rules, or coordinate with other clients before using force: true.'],
@@ -328,25 +334,30 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   }
   // App capture owns its routing deadline. At expiry the whole capture ends
   // (PAC restored, gateway stopped, claims re-synced), serialized with the
-  // mutating tools; a superseded timer is a no-op.
-  let appExpiryTimer = null, appExpiryToken = 0, appStartedEngine = false;
+  // mutating tools; a superseded timer is a no-op. The timer re-checks the
+  // wall clock, so a deadline passed while the Mac slept is enforced on wake.
+  const appExpiry = { leaseTimer: null };
+  let appExpiryToken = 0, appStartedEngine = false, appLegacyParticipant = false;
   function armAppExpiry(seconds) {
-    if (appExpiryTimer !== null) (clearTimer ?? clearTimeout)(appExpiryTimer);
     const token = ++appExpiryToken;
-    appExpiryTimer = (setTimer ?? setTimeout)(() => {
-      const expired = resourceMutation.then(() => token === appExpiryToken && (appGateway || appScope) ? stopAppGateway() : null);
+    armLeaseTimer(appExpiry, seconds * 1000, () => {
+      const expired = resourceMutation.then(() => token === appExpiryToken && (appGateway || appScope) ? endAppCapture({ reason: 'expired' }) : null);
       resourceMutation = expired.catch(() => {});
-      return expired.catch(error => logLine('daemon', 'app capture expiry cleanup failed', { message: error?.message ?? String(error) }));
-    }, seconds * 1000);
-    appExpiryTimer?.unref?.();
+      expired.catch(error => logLine('daemon', 'app capture expiry cleanup failed', { message: error?.message ?? String(error) }));
+    }, { now, setTimer: setTimer ?? setTimeout, clearTimer: clearTimer ?? clearTimeout });
   }
   function resetAppCapture() {
     appGateway = null; appScope = null; appOwner = null;
     appParticipants.clear();
     engine.appRoute = null;
-    if (appExpiryTimer !== null) (clearTimer ?? clearTimeout)(appExpiryTimer);
-    appExpiryTimer = null; appExpiryToken++; appStartedEngine = false;
+    if (appExpiry.leaseTimer != null) (clearTimer ?? clearTimeout)(appExpiry.leaseTimer);
+    appExpiry.leaseTimer = null; appExpiryToken++; appStartedEngine = false; appLegacyParticipant = false;
   }
+  // The capture owner, or a reconnected owner: a new client id with the same
+  // task id once the old client id is no longer alive.
+  const isAppOwner = (context, taskId = owner(context).task_id) => Boolean(appOwner?.client_id)
+    && (appOwner.client_id === owner(context).client_id
+      || (appOwner.task_id != null && appOwner.task_id === taskId && !clientRegistry?.isAlive(appOwner.client_id)));
   const simWatcherEvents = [];
   const onboardingPortal = new DeviceOnboardingPortal();
   const operatorUi = new OperatorUiServer({
@@ -516,10 +527,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (appGateway) throw Object.assign(new Error('App-only capture is active. Stop it before switching capture modes.'), { code: 'APP_CAPTURE_ACTIVE' });
     const {
       port, auto_setup = false, network_service, pac_port, tls_passthrough, max_body_size,
-      trust_host_ca = false, allow_remote = false, allowed_remote_ips = [],
-      remote_access_ttl_seconds = 3600,
-      capture_body_mode = 'text',
-      enable_socks = false,
+      trust_host_ca = false, allow_remote, allowed_remote_ips,
+      remote_access_ttl_seconds,
+      capture_body_mode,
+      enable_socks,
     } = args;
     if ((args.ca_key_path == null) !== (args.ca_cert_path == null)) {
       const error = new Error('ca_key_path and ca_cert_path must be provided together.');
@@ -538,15 +549,16 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (auto_setup) validateRoutingDomains(domains, { allowBroad: args.allow_broad_routing === true });
     const started = await engine.start({
       port: port ?? PROXY_PORT_DEFAULT,
-      tlsPassthrough: tls_passthrough,
+      // Explicit arguments win; omitted ones inherit the daemon's options.
+      tlsPassthrough: tls_passthrough ?? engineDefaults.tlsPassthrough,
       maxBodySize: max_body_size,
-      allowRemote: allow_remote,
-      allowedRemoteIps: allowed_remote_ips,
-      remoteAccessTtlSeconds: remote_access_ttl_seconds,
-      captureBodyMode: capture_body_mode,
-      enableSocks: enable_socks,
-      caKeyPath,
-      caCertPath,
+      allowRemote: allow_remote ?? engineDefaults.allowRemote ?? false,
+      allowedRemoteIps: allowed_remote_ips ?? engineDefaults.allowedRemoteIps ?? [],
+      remoteAccessTtlSeconds: remote_access_ttl_seconds ?? engineDefaults.remoteAccessTtlSeconds ?? 3600,
+      captureBodyMode: capture_body_mode ?? engineDefaults.captureBodyMode ?? 'text',
+      enableSocks: enable_socks ?? engineDefaults.enableSocks ?? false,
+      caKeyPath: caKeyPath ?? engineDefaults.caKeyPath ?? null,
+      caCertPath: caCertPath ?? engineDefaults.caCertPath ?? null,
       upstreamProxyConfig: upstream?.proxyConfig ?? null,
       upstreamProxyPublicConfig: upstream?.publicConfig ?? null,
     });
@@ -622,7 +634,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   async function start_app_capture(args = {}, context = {}) {
     await guardGlobal(args, context);
     const caller = owner(context);
-    if (engine.isRunning() && appScope?.bundle_id === args.bundle_id && appScope?.device_id === args.udid) {
+    // An identical retry that omitted udid is compared against the resolved Simulator.
+    const reuseUdid = args.udid ?? (engine.isRunning() && appScope?.bundle_id === args.bundle_id
+      ? await appOps.resolveApplication(args).then(app => app.device.udid, () => undefined) : undefined);
+    if (engine.isRunning() && appScope?.bundle_id === args.bundle_id && appScope?.device_id === reuseUdid) {
       const state = await readState();
       let routing = null;
       if (!state?.routing_active || args.duration_seconds !== undefined) {
@@ -630,15 +645,25 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
           networkService: args.network_service ?? state?.network_service ?? networkService,
           pacPort: args.pac_port ?? state?.pac_port ?? pacPort, manageLease: false,
           proxyPort: appGateway.port, pacServer, durationSeconds: args.duration_seconds ?? 3600, ...routingCommands });
-        if (state?.routing_active) routing = await applyRouting();
-        else ({ routing } = await setupSimulatorRouting({
-          certPath: await activeCaCertificate(), keyPath: engine.caKeyPath,
-          trust: (certPath) => appOps.trustDevices(certPath, { device_ids: [args.udid] }), applyRouting,
-          ...(appOps.verifyCertificate ? { verify: appOps.verifyCertificate } : {}),
-        }));
+        try {
+          if (state?.routing_active) routing = await applyRouting();
+          else ({ routing } = await setupSimulatorRouting({
+            certPath: await activeCaCertificate(), keyPath: engine.caKeyPath,
+            trust: (certPath) => appOps.trustDevices(certPath, { device_ids: [appScope.device_id] }), applyRouting,
+            ...(appOps.verifyCertificate ? { verify: appOps.verifyCertificate } : {}),
+          }));
+        } catch (error) {
+          // A refusal before routing changed keeps the old capture and deadline;
+          // an apply that was rolled back left it unrouted, so end it cleanly.
+          if (!(await readState())?.routing_active) await endAppCapture({ context }).catch(cleanup => {
+            error.details = { ...error.details, cleanup_error: cleanup?.message ?? String(cleanup) };
+          });
+          throw error;
+        }
         armAppExpiry(args.duration_seconds ?? 3600);
       }
       if (caller.client_id !== LEGACY_CLIENT_ID) appParticipants.add(caller.client_id);
+      else appLegacyParticipant = true; // blocks the owner's automatic end in finish_capture_task
       return { status: 'capturing_app', scope: appScope, port: appGateway.port, reused: true,
         session: await engine.sessionStore.getSession(engine.sessionId),
         routing, routing_expires_at: routing?.expires_at ?? state?.routing_expires_at ?? null,
@@ -735,19 +760,39 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if ((await claims.listClaims({ now: now() })).length) await routingController().sync().catch(() => {});
   }
 
-  // Ends app capture; also stops the engine only when start_app_capture started it.
-  async function endAppCapture() {
-    if (!appGateway && !appScope) return false;
+  // Live clients other than the caller that use the proxy: routing claims,
+  // app-capture participants, live task leases, and reverse proxies the
+  // caller's own leases do not track (their owner is unknown).
+  async function proxyUsers(context) {
+    const me = owner(context).client_id;
+    const ids = await otherLiveClientIds(context);
+    for (const id of [appOwner?.client_id, ...appParticipants]) if (id && id !== me && clientRegistry?.isAlive(id)) ids.add(id);
+    const leases = await captureLease.mutate(data => Object.values(data.leases));
+    for (const lease of leases) if (lease.client_id !== me && lease.client_id !== LEGACY_CLIENT_ID && clientRegistry?.isAlive(lease.client_id)) ids.add(lease.client_id);
+    const mine = new Set(leases.filter(lease => lease.client_id === me).flatMap(lease => lease.resources ?? [])
+      .filter(r => r.kind === 'reverse_proxy').map(r => r.id));
+    for (const proxy of reverseProxies.list()) if (!mine.has(proxy.id)) ids.add(`reverse_proxy:${proxy.id}`);
+    return ids;
+  }
+
+  // Ends app capture; also stops the engine when start_app_capture started it,
+  // unless another live client uses that proxy. Expiry ends it the same way.
+  async function endAppCapture({ reason = 'stopped', context } = {}) {
+    if (!appGateway && !appScope) return { stopped: false, proxy_stopped: false, proxy_kept_reason: null };
     const startedEngine = appStartedEngine;
+    const users = startedEngine ? await proxyUsers(context ?? { client_id: appOwner?.client_id ?? undefined, task_id: appOwner?.task_id }) : new Set();
     await stopAppGateway();
-    if (startedEngine) await stop_proxy();
-    return true;
+    const proxy_stopped = startedEngine && users.size === 0;
+    if (proxy_stopped) await stop_proxy();
+    if (reason === 'expired') logLine('daemon', 'app capture expired', { proxy_stopped, other_clients_active: users.size });
+    return { stopped: true, proxy_stopped, proxy_kept_reason: startedEngine && !proxy_stopped ? 'other_clients_active' : null };
   }
 
   async function stop_app_capture(args = {}, context = {}) {
-    await guardGlobal(args, context, { appCapture: true, routingClaims: false });
-    const stopped = await endAppCapture();
-    return { status: stopped ? 'app_capture_stopped' : 'not_active', proxy_running: engine.isRunning(), routing: await routingStatus() };
+    await guardGlobal(args, context, { appCapture: !isAppOwner(context), routingClaims: false });
+    const { stopped, proxy_stopped, proxy_kept_reason } = await endAppCapture({ context });
+    return { status: stopped ? 'app_capture_stopped' : 'not_active', proxy_running: engine.isRunning(),
+      proxy_stopped, proxy_kept_reason, routing: await routingStatus() };
   }
 
   async function stop_proxy(_args = {}, { routingOnly = false, skipRouting = false, timeoutCapMs, graceMs } = {}) {
@@ -2513,12 +2558,16 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       removed.push({ kind: resource.kind, id: resource.id });
     }
     // End an app capture this task started once no other live participant uses it.
+    // A legacy client that joined is still using it; a failed stop still releases the lease.
     const me = owner(context).client_id;
-    const app_capture_stopped = !args.keep_resources && Boolean(appOwner?.client_id) && appOwner.client_id === me
-      && appOwner.task_id === lease.task_id && ![...appParticipants].some(id => id !== me && clientRegistry?.isAlive(id))
-      && await endAppCapture();
+    let app_capture_stopped = false, app_capture_error = null;
+    if (!args.keep_resources && isAppOwner(context, lease.task_id) && appOwner.task_id === lease.task_id && !appLegacyParticipant
+      && ![...appParticipants].some(id => id !== me && clientRegistry?.isAlive(id))) {
+      try { app_capture_stopped = (await endAppCapture({ context })).stopped; }
+      catch (error) { app_capture_error = { message: error?.message ?? String(error), code: error?.code ?? null }; }
+    }
     const lease_status = await captureLease.finish(lease.lease_id, retained, context);
-    return { app_capture_stopped, kept: retained, orphaned: lease_status.orphaned_resources, lease_status, status: 'finished', task_id: lease.task_id, removed, retained, lease_released: true,
+    return { app_capture_stopped, ...(app_capture_error ? { app_capture_error } : {}), kept: retained, orphaned: lease_status.orphaned_resources, lease_status, status: 'finished', task_id: lease.task_id, removed, retained, lease_released: true,
       capture_continues: engine.isRunning(), evidence_preserved: true, stored_rules_updated: storedChanged,
       next_actions: retained.length ? ['Retained resources were explicitly kept or changed since this task owned them. Inspect before removing them.'] : [] };
   }

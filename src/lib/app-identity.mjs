@@ -28,7 +28,7 @@ function reinstallCandidate(actual, selected) {
 export function createAppClassifier({
   appPath, resolveAppPath, verifyProcess = async () => true,
   execute = executeFile, realpath = fs.realpath, maxPending = 128,
-  verifyTtlMs = 30_000, maxVerified = 256,
+  verifyTtlMs = 5_000, negativeVerifyTtlMs = 2_000, maxVerified = 256, now = Date.now,
 }) {
   let selectedPath = path.resolve(appPath);
   let draining = false;
@@ -39,17 +39,20 @@ export function createAppClassifier({
   let lastUnknownAt = null;
   let pathRefreshes = 0;
   // `simctl spawn` results, keyed by pid and executable path so a reused pid
-  // running another binary is checked again. Concurrent connections share one
-  // in-flight check; failures are not kept, so they stay fail-open.
+  // running another binary is checked again. Runtime (system) apps share one
+  // path across Simulators, so a pid reused by another Simulator's process is
+  // trusted for at most `verifyTtlMs`; a "no" is kept for at most 2 s.
+  // Concurrent connections share one in-flight check; failures are not kept,
+  // so they stay fail-open.
   const verified = new Map();
   const verify = (pid, executable) => {
     const key = `${pid}\0${executable}`;
     const hit = verified.get(key);
-    if (hit && Date.now() - hit.at < verifyTtlMs) return hit.result;
+    if (hit && now() - hit.at < (hit.positive === false ? Math.min(verifyTtlMs, negativeVerifyTtlMs) : verifyTtlMs)) return hit.result;
     verified.delete(key);
     while (verified.size && verified.size >= maxVerified) verified.delete(verified.keys().next().value);
     const entry = { at: Infinity, result: Promise.resolve().then(() => verifyProcess(pid)) };
-    entry.result.then(() => { entry.at = Date.now(); },
+    entry.result.then((value) => { entry.at = now(); entry.positive = Boolean(value); },
       () => { if (verified.get(key) === entry) verified.delete(key); });
     verified.set(key, entry);
     return entry.result;

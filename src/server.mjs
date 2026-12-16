@@ -281,9 +281,16 @@ async function runDaemon(args) {
     catch (error) { engine.diagnostics.push({ kind: 'session-restore-failed', code: error.code ?? 'SESSION_RESTORE_FAILED' }); }
   }
   const pacServer = createDaemonPacServer();
-  tools = makeTools({ engine, pacServer, mode: 'daemon', clientRegistry, pacPort: args.pacPort ?? PAC_PORT_DEFAULT, networkService: args.networkService });
-
   const { domains, tls_passthrough } = await loadDomainsConfig(args);
+  // One set of engine options for the daemon's own start and for every later
+  // restart (for example by start_app_capture after stop_proxy).
+  const engineDefaults = Object.freeze({
+    tlsPassthrough: tls_passthrough, allowRemote: args.allowRemoteProxy, allowedRemoteIps: args.remoteAllowlist,
+    remoteAccessTtlSeconds: args.remoteAccessTtlSeconds, captureBodyMode: args.captureBodyMode,
+    enableSocks: args.enableSocks, caKeyPath: args.caKeyPath, caCertPath: args.caCertPath,
+  });
+  tools = makeTools({ engine, pacServer, mode: 'daemon', clientRegistry, pacPort: args.pacPort ?? PAC_PORT_DEFAULT, networkService: args.networkService, engineDefaults });
+
   if (!args.skipRouting && domains.length) validateRoutingDomains(domains, { allowBroad: args.allowBroadRouting === true });
 
   const proxyPort = args.proxyPort ?? PROXY_PORT_DEFAULT;
@@ -311,17 +318,7 @@ async function runDaemon(args) {
     }
   }
   phaseStart('engine');
-  await engine.start({
-    port: proxyPort,
-    tlsPassthrough: tls_passthrough,
-    allowRemote: args.allowRemoteProxy,
-    allowedRemoteIps: args.remoteAllowlist,
-    remoteAccessTtlSeconds: args.remoteAccessTtlSeconds,
-    captureBodyMode: args.captureBodyMode,
-    enableSocks: args.enableSocks,
-    caKeyPath: args.caKeyPath,
-    caCertPath: args.caCertPath,
-  });
+  await engine.start({ port: proxyPort, ...engineDefaults });
   process.stderr.write(`[proxyfan] proxy listening on :${engine.port}\n`);
 
   phaseStart('routing');

@@ -103,10 +103,9 @@ export async function runCaptureSetup({ ask, write, call }) {
     write('Capture is ready. Run the app action, then ask your agent to inspect its requests.\n');
     return result;
   } catch (error) {
-    // A capture of a different app belongs to someone else; leave it running.
-    if (!(scope === 'app' && error?.code === 'CAPTURE_ALREADY_RUNNING')) {
-      await call(scope === 'app' ? 'stop_app_capture' : 'stop_proxy', {}).catch(() => {});
-    }
+    // start_app_capture cleans up its own failed start; stopping here could end
+    // a capture this wizard did not start.
+    if (scope !== 'app') await call('stop_proxy', {}).catch(() => {});
     throw error;
   }
 }

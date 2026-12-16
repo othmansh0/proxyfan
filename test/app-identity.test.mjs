@@ -51,6 +51,27 @@ test('a burst shares a fresh socket snapshot and process verification instead of
   assert.equal(processChecks, 1, 'the slow process check is cached per pid and executable (see app-classifier-latency)');
 });
 
+test('PID identity does not outlive the short cache: a replaced process with the same pid and path is checked again', async () => {
+  let clock = 1_000_000, processChecks = 0, alive = true;
+  const classify = createAppClassifier({ appPath: '/sim/Selected.app', realpath: async (value) => value, now: () => clock,
+    verifyProcess: async () => { processChecks += 1; return alive; },
+    execute: async (file) => ({ stdout: file === '/usr/sbin/lsof' ? 'p200\nn127.0.0.1:50000->127.0.0.1:8083\n' : '/sim/Selected.app/Selected' }) });
+  const socket = { remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 };
+  assert.equal(await classify(socket), 'selected');
+  assert.equal(processChecks, 1);
+  alive = false; // the selected process exits; another Simulator's process reuses pid 200 and the same runtime path
+  clock += 5_000;
+  assert.equal(await classify(socket), 'other', 'a batch after the 5 s cache checks the process again');
+  assert.equal(processChecks, 2, 'PID identity must not outlive the short cache');
+  clock += 2_000;
+  alive = true;
+  assert.equal(await classify(socket), 'selected', 'a negative result is kept for at most 2 s');
+  assert.equal(processChecks, 3);
+  clock += 1_000;
+  assert.equal(await classify(socket), 'selected');
+  assert.equal(processChecks, 3, 'a positive result is still reused within 5 s');
+});
+
 test('reinstall refreshes the bundle path only for a positively verified selected Simulator process', async () => {
   let refreshes = 0;
   for (const allowed of [true, false]) {
