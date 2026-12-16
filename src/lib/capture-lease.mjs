@@ -33,9 +33,10 @@ const emptyStore = () => ({ leases: {}, orphaned_resources: [] });
 const key = (client, task) => JSON.stringify([client, task]);
 
 export class CaptureLease {
+  // onAdopted({ lease_id, task_id, from_client_id, to_client_id }) runs after a lease moved to a new client id.
   constructor({ read = readState, clock = Date.now, directory = STATE_DIR,
-    registry, recordEvent = recordRuntimeEvent } = {}) {
-    Object.assign(this, { read, clock, registry, recordEvent });
+    registry, recordEvent = recordRuntimeEvent, onAdopted = () => {} } = {}) {
+    Object.assign(this, { read, clock, registry, recordEvent, onAdopted });
     this.file = path.join(directory, 'leases.json');
     this.snapshot = emptyStore();
     // Registries may be partial (presence-only callers and tests); hook only
@@ -91,9 +92,10 @@ export class CaptureLease {
     }
   }
 
-  mutate(fn, { expire = true } = {}) {
+  mutate(fn, { expire = true, before } = {}) {
     const operation = (queues.get(this.file) ?? Promise.resolve()).then(async () => {
       const data = await this.load();
+      before?.(data);
       if (expire) await this.expire(data);
       // Persist expiry even when the requested mutation subsequently fails.
       await atomicWriteJson(this.file, data);
@@ -140,13 +142,28 @@ export class CaptureLease {
     });
   }
 
-  acquire({ task_id, ttl_seconds = 900, capture_lease_id } = {}, context = {}) {
-    return this.mutate(data => {
-      if (typeof task_id !== 'string' || !/^[A-Za-z0-9._-]{1,96}$/.test(task_id)
-        || !Number.isInteger(ttl_seconds) || ttl_seconds < 30 || ttl_seconds > 3600) {
+  async acquire({ task_id, ttl_seconds = 900, capture_lease_id } = {}, context = {}) {
+    const client_id = context.client_id ?? 'legacy', id = key(client_id, task_id);
+    const valid = typeof task_id === 'string' && /^[A-Za-z0-9._-]{1,96}$/.test(task_id)
+      && Number.isInteger(ttl_seconds) && ttl_seconds >= 30 && ttl_seconds <= 3600;
+    let adopted = null;
+    // Adopt before expiry: a holder that lost presence would otherwise be orphaned first.
+    const adopt = data => {
+      const held = valid && capture_lease_id && !data.leases[id] && Object.values(data.leases).find(l => l.lease_id === capture_lease_id
+        && l.task_id === task_id && l.client_id !== client_id && l.client_id !== 'legacy' && Date.parse(l.expires_at) > this.clock());
+      if (!held) return;
+      if (this.registry?.isAlive?.(held.client_id) !== false) {
+        throw leaseError('CAPTURE_OWNED', 'This task lease belongs to another live client. Wait for its presence to expire, then acquire again with the same capture_lease_id.', this.status(null, context, data));
+      }
+      delete data.leases[key(held.client_id, task_id)];
+      data.leases[id] = { ...held, client_id };
+      adopted = { lease_id: held.lease_id, task_id, from_client_id: held.client_id, to_client_id: client_id };
+    };
+    const result = await this.mutate(async data => {
+      if (!valid) {
         throw Object.assign(new Error('Use a task_id of 1–96 safe characters and a lease TTL of 30–3600 seconds.'), { code: 'INVALID_CAPTURE_LEASE' });
       }
-      const client_id = context.client_id ?? 'legacy', id = key(client_id, task_id);
+      if (adopted) await this.recordEvent('lease_adopted', { details: { from_client_id: adopted.from_client_id, to_client_id: client_id } });
       let current = data.leases[id];
       // A pre-identity bridge may resume its migrated lease with its explicit token.
       const migrated = data.leases[key('legacy', task_id)];
@@ -158,10 +175,14 @@ export class CaptureLease {
         created_at: current?.created_at ?? new Date(this.clock()).toISOString(), ttl_seconds,
         expires_at: new Date(this.clock() + ttl_seconds * 1000).toISOString(), resources: current?.resources ?? [] };
       data.leases[id] = lease;
-      return { status: current ? 'renewed' : 'acquired', capture_lease_id: lease.lease_id, task_id,
+      return { status: adopted ? 'adopted' : current ? 'renewed' : 'acquired', capture_lease_id: lease.lease_id, task_id,
         expires_at: lease.expires_at, lease_status: this.status(null, { client_id, task_id }, data),
         next_actions: ['Call finish_capture_task to remove unchanged task resources, or release_capture_lease to keep them as orphans.'] };
-    });
+    }, { before: adopt });
+    if (adopted) {
+      try { await this.onAdopted(adopted); } catch (error) { console.error('Lease adoption hook failed:', error.code ?? error.message); }
+    }
+    return result;
   }
 
   release(args = {}, context = {}) {
@@ -207,28 +228,35 @@ export class CaptureLease {
   }
 }
 
-// Each stdio connection remembers only the lease it explicitly acquired. No
-// caller identity is inferred from a shared auth token or an MCP session ID.
+// Each stdio connection remembers only the leases it explicitly acquired, one
+// per task. No caller identity is inferred from a shared auth token or an MCP
+// session ID.
 export function rememberCaptureLease(dispatch) {
-  let leaseId = null;
-  let expiredLeaseId = null;
+  const leases = new Map(), expired = new Map();
   return async (tool, args = {}, context = {}) => {
+    const acquiring = tool === 'acquire_capture_lease';
+    // Attach by task; without one, only an unambiguous single lease. A new
+    // task never borrows another task's lease.
+    const task = args.task_id ?? (!acquiring && leases.size === 1 ? leases.keys().next().value : undefined);
+    const leaseId = task === undefined ? null : leases.get(task) ?? null;
     // Retain expired ownership only for explicit reacquisition. Never attach
     // an expired lease to ordinary controls or silently retry a mutation.
-    if (tool === 'acquire_capture_lease' && !args.capture_lease_id && !leaseId && expiredLeaseId) {
-      args = { ...args, capture_lease_id: expiredLeaseId };
+    if (acquiring && !args.capture_lease_id && !leaseId && expired.has(task)) {
+      args = { ...args, capture_lease_id: expired.get(task) };
     }
     if (leaseId && !args.capture_lease_id && (LEASE_PROTECTED_TOOLS.has(tool)
-      || tool === 'acquire_capture_lease' || tool === 'release_capture_lease')) {
+      || acquiring || tool === 'release_capture_lease')) {
       args = { ...args, capture_lease_id: leaseId };
     }
     try {
       const result = await dispatch(tool, args, context);
-      if (tool === 'acquire_capture_lease') { leaseId = result.capture_lease_id; expiredLeaseId = null; }
-      if (tool === 'release_capture_lease' || tool === 'finish_capture_task' && result.lease_released) { leaseId = null; expiredLeaseId = null; }
+      if (acquiring) { const id = result.task_id ?? args.task_id; leases.set(id, result.capture_lease_id); expired.delete(id); }
+      if (tool === 'release_capture_lease' || tool === 'finish_capture_task' && result.lease_released) {
+        for (const [id, lease] of leases) if (id === task || lease === args.capture_lease_id) { leases.delete(id); expired.delete(id); }
+      }
       return result;
     } catch (error) {
-      if (error.code === 'CAPTURE_LEASE_EXPIRED') { expiredLeaseId = leaseId; leaseId = null; }
+      if (error.code === 'CAPTURE_LEASE_EXPIRED' && leaseId) { expired.set(task, leaseId); leases.delete(task); }
       throw error;
     }
   };
