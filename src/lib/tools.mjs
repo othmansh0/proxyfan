@@ -658,6 +658,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return listSimulatorApplications(args);
   }
 
+  // Safari's traffic comes from WebKit's networking process, never the app itself.
+  const SAFARI_BUNDLE_ID = 'com.apple.mobilesafari';
+  const SAFARI_WARNING = 'Safari loads pages through WebKit\'s networking process, which app-only capture cannot attribute. Use domain capture (set_proxy_routing) for Safari or web views.';
   async function start_app_capture(args = {}, context = {}) {
     await guardGlobal(args, context);
     const caller = owner(context);
@@ -694,6 +697,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       return { status: 'capturing_app', scope: appScope, port: appGateway.port, reused: true,
         session: await engine.sessionStore.getSession(engine.sessionId),
         routing, routing_expires_at: routing?.expires_at ?? state?.routing_expires_at ?? null,
+        ...(args.bundle_id === SAFARI_BUNDLE_ID ? { warnings: [SAFARI_WARNING] } : {}),
         next_actions: ['Existing capture was reused without restarting the app. Routing is renewed only when expired or duration_seconds is supplied. Inspect get_flows to verify the target request.'] };
     }
     if (appScope) throw Object.assign(new Error('Another app-only capture is active. Stop it before capturing a different app or Simulator.'), {
@@ -760,7 +764,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
         : await appOps.restartApp({ udid: app.device.udid, bundle_id: args.bundle_id, developer_dir: app.developerDir });
       if (restart?.failed?.length) throw Object.assign(new Error('The selected app could not be launched.'), { code: 'APP_LAUNCH_FAILED' });
       return { status: 'capturing_app', scope: appScope, port: appGateway.port, trust, routing, restart, session: session.session,
-        reused_running_proxy: reuseEngine,
+        reused_running_proxy: reuseEngine, ...(args.bundle_id === SAFARI_BUNDLE_ID ? { warnings: [SAFARI_WARNING] } : {}),
         network_scope: 'Mac proxy routing uses a local gateway; other apps are forwarded without inspection or storage.',
         next_actions: ['Trigger the app request, then call wait_for_flow or get_flows. App flows are attributed to this agent and Simulator.'] };
     } catch (error) {
@@ -784,11 +788,15 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
   async function stopAppGateway() {
     let routingCleanupError = null;
     try { await clearPacRouting({ pacServer, run }); }
-    catch (error) { routingCleanupError = error?.message ?? String(error); await neutralizeRouting(); }
+    catch (error) {
+      routingCleanupError = { code: typeof error?.code === 'string' ? error.code : 'ROUTING_RESTORE_FAILED', message: error?.message ?? String(error) };
+      await neutralizeRouting();
+    }
     try { await appGateway?.stop(); } finally { resetAppCapture(); }
     await patchState({ proxy_port: engine.port, capture_scope: null,
-      ...(routingCleanupError ? { cleanup_error: routingCleanupError } : {}) });
+      ...(routingCleanupError ? { cleanup_error: routingCleanupError.message } : {}) });
     if ((await claims.listClaims({ now: now() })).length) await routingController().sync().catch(() => {});
+    return { routing_cleanup_error: routingCleanupError };
   }
 
   // Live clients other than the caller that use the proxy: routing claims,
@@ -812,18 +820,24 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (!appGateway && !appScope) return { stopped: false, proxy_stopped: false, proxy_kept_reason: null };
     const startedEngine = appStartedEngine;
     const users = startedEngine ? await proxyUsers(context ?? { client_id: appOwner?.client_id ?? undefined, task_id: appOwner?.task_id }) : new Set();
-    await stopAppGateway();
+    const { routing_cleanup_error } = await stopAppGateway();
     const proxy_stopped = startedEngine && users.size === 0;
     if (proxy_stopped) await stop_proxy();
     if (reason === 'expired') logLine('daemon', 'app capture expired', { proxy_stopped, other_clients_active: users.size });
-    return { stopped: true, proxy_stopped, proxy_kept_reason: startedEngine && !proxy_stopped ? 'other_clients_active' : null };
+    if (routing_cleanup_error) logLine('daemon', 'app capture routing restore failed', { reason, ...routing_cleanup_error });
+    return { stopped: true, proxy_stopped, proxy_kept_reason: startedEngine && !proxy_stopped ? 'other_clients_active' : null,
+      ...(routing_cleanup_error ? { routing_cleanup_error } : {}) };
   }
+
+  // The routing restore failed: macOS may still point at ProxyFan's PAC.
+  const routingCleanupWarning = error => `Routing restore failed (${error.code}): ${error.message} The recorded PAC settings are kept for recovery; check get_proxy_status.`;
 
   async function stop_app_capture(args = {}, context = {}) {
     await guardGlobal(args, context, { appCapture: !isAppOwner(context), routingClaims: false });
-    const { stopped, proxy_stopped, proxy_kept_reason } = await endAppCapture({ context });
+    const { stopped, proxy_stopped, proxy_kept_reason, routing_cleanup_error } = await endAppCapture({ context });
     return { status: stopped ? 'app_capture_stopped' : 'not_active', proxy_running: engine.isRunning(),
-      proxy_stopped, proxy_kept_reason, routing: await routingStatus() };
+      proxy_stopped, proxy_kept_reason, routing: await routingStatus(),
+      ...(routing_cleanup_error ? { routing_cleanup_error, warnings: [routingCleanupWarning(routing_cleanup_error)] } : {}) };
   }
 
   async function stop_proxy(_args = {}, { routingOnly = false, skipRouting = false, timeoutCapMs, graceMs } = {}) {
@@ -1043,6 +1057,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     if (checks.host_ca_required && !checks.host_ca_trusted) findings.push(finding('HOST_CA_UNTRUSTED', 'The proxy CA is not trusted in the current macOS login keychain.', 'warning'));
     if (checks.app_capture_coverage_degraded) findings.push(finding('APP_ATTRIBUTION_DEGRADED',
       'Some socket owners could not be verified and passed through without capture. Inspect attribution reasons; zero persistence drops does not establish complete app coverage.', 'warning', gateway.attribution));
+    if (appScope?.mode === 'app' && gateway?.attribution?.webkit_networking_count > 0) findings.push(finding('WEB_CONTENT_NOT_ATTRIBUTED',
+      'WebKit\'s networking process used the app gateway. Web content (Safari, web views) loads through it and app-only capture cannot attribute it, so it passed through uninspected. Use domain capture (set_proxy_routing) for web content.', 'warning', { count: gateway.attribution.webkit_networking_count }));
     if (!checks.simulator_tooling_ready) findings.push(finding(certificate.xcode?.code ?? 'SIMULATOR_TOOLING_UNAVAILABLE', certificate.xcode?.recovery ?? 'Select a full Xcode installation with Command Line Tools.', 'error'));
     if (checks.simulator_tooling_ready && checks.booted_simulators === 0) findings.push(finding('NO_BOOTED_SIMULATOR', 'Boot the target Simulator, then run setup_simulator_certificate.', 'warning'));
     if (tlsFailures.length) findings.push(finding('TLS_HANDSHAKE_FAILURE', 'The client reached the proxy but TLS failed. Check CA trust first, then certificate pinning or a custom trust evaluator.', 'error', { count: tlsFailures.length }));
@@ -2642,14 +2658,15 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     // End an app capture this task started once no other live participant uses it.
     // A legacy client that joined is still using it; a failed stop still releases the lease.
     const me = owner(context).client_id;
-    let app_capture_stopped = false, app_capture_error = null;
+    let app_capture_stopped = false, app_capture_error = null, routing_cleanup_error = null;
     if (!args.keep_resources && isAppOwner(context, lease.task_id) && appOwner.task_id === lease.task_id && !appLegacyParticipant
       && ![...appParticipants].some(id => id !== me && clientRegistry?.isAlive(id))) {
-      try { app_capture_stopped = (await endAppCapture({ context })).stopped; }
+      try { ({ stopped: app_capture_stopped, routing_cleanup_error = null } = await endAppCapture({ context })); }
       catch (error) { app_capture_error = { message: error?.message ?? String(error), code: error?.code ?? null }; }
     }
     const lease_status = await captureLease.finish(lease.lease_id, retained, context);
-    return { app_capture_stopped, ...(app_capture_error ? { app_capture_error } : {}), kept: retained, orphaned: lease_status.orphaned_resources, lease_status, status: 'finished', task_id: lease.task_id, removed, retained, lease_released: true,
+    return { app_capture_stopped, ...(app_capture_error ? { app_capture_error } : {}),
+      ...(routing_cleanup_error ? { routing_cleanup_error, warnings: [routingCleanupWarning(routing_cleanup_error)] } : {}), kept: retained, orphaned: lease_status.orphaned_resources, lease_status, status: 'finished', task_id: lease.task_id, removed, retained, lease_released: true,
       capture_continues: engine.isRunning(), evidence_preserved: true, stored_rules_updated: storedChanged,
       next_actions: retained.length ? ['Retained resources were explicitly kept or changed since this task owned them. Inspect before removing them.'] : [] };
   }

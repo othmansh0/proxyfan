@@ -175,6 +175,8 @@ function toolResultSchema(dataSchema = z.looseObject({})) {
 // New clients should read only the versioned envelope fields.
 export const toolOutputSchema = toolResultSchema();
 
+// A routing restore that failed while app capture ended: ProxyFan code and message.
+const routingCleanupErrorSchema = z.object({ code: z.string(), message: z.string() });
 const leaseStatusSchema = z.object({
   active: z.boolean(), task_id: z.string().nullable(), expires_at: z.string().nullable(),
   owned_resource_count: z.number().int().nonnegative(), other_lease_count: z.number().int().nonnegative(),
@@ -209,6 +211,7 @@ const typedToolOutputSchemas = Object.freeze({
     kept: z.array(z.unknown()), orphaned: z.array(z.unknown()), lease_status: leaseStatusSchema,
     status: z.literal('finished'), task_id: z.string(), removed: z.array(z.unknown()), retained: z.array(z.unknown()),
     lease_released: z.literal(true), capture_continues: z.boolean(), evidence_preserved: z.literal(true),
+    routing_cleanup_error: routingCleanupErrorSchema.optional(),
   })),
   acquire_capture_lease: toolResultSchema(z.looseObject({
     lease_status: leaseStatusSchema,
@@ -230,6 +233,7 @@ const typedToolOutputSchemas = Object.freeze({
   stop_app_capture: toolResultSchema(z.looseObject({
     status: z.enum(['app_capture_stopped', 'not_active']), proxy_running: z.boolean(), routing: z.looseObject({}),
     proxy_stopped: z.boolean(), proxy_kept_reason: z.enum(['other_clients_active']).nullable(),
+    routing_cleanup_error: routingCleanupErrorSchema.optional(),
   })),
   get_proxy_status: toolResultSchema(proxyStatusSchema),
   get_flows: toolResultSchema(flowListSchema),
