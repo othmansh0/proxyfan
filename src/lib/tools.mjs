@@ -871,7 +871,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     await routingController().stop();
     let routingCleanupError = null;
     try { await clearPacRouting({ pacServer, run }); }
-    catch (error) { routingCleanupError = error?.message ?? String(error); await neutralizeRouting(); }
+    catch (error) {
+      routingCleanupError = { code: typeof error?.code === 'string' ? error.code : 'ROUTING_RESTORE_FAILED', message: error?.message ?? String(error) };
+      await neutralizeRouting();
+    }
     try { await appGateway?.stop(); } finally { resetAppCapture(); }
     const out = await engine.stop();
     await stop_sim_watcher();
@@ -881,10 +884,10 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       proxy_port: null,
       capture_scope: null,
       stopped_at: new Date().toISOString(),
-      ...(routingCleanupError ? { cleanup_error: routingCleanupError } : {}),
+      ...(routingCleanupError ? { cleanup_error: routingCleanupError.message } : {}),
     });
     return routingCleanupError
-      ? { ...out, status: 'stopped_with_routing_warning', routing_cleanup_error: routingCleanupError }
+      ? { ...out, status: 'stopped_with_routing_warning', routing_cleanup_error: routingCleanupError, warnings: [routingCleanupWarning(routingCleanupError)] }
       : out;
   }
 

@@ -193,3 +193,21 @@ test('diagnose_ios_capture has no web-content warning for another app with unatt
   assert.match(degraded.message, /WKWebView/);
   assert.match(degraded.message, /set_proxy_routing/);
 });
+
+test('stop_proxy reports a failed routing restore as { code, message } with a warning, like stop_app_capture', async t => {
+  const f = await fixture(t, { network: fakeNetwork({ enabled: false, url: 'http://corp.example/proxy.pac' }) });
+  await start(f);
+  f.net.faults['-setautoproxystate off'] = service => { throw emptyPacUrlError(service); };
+  const stopped = await f.tools.stop_proxy({}, owner);
+  assert.equal(stopped.status, 'stopped_with_routing_warning');
+  assert.equal(stopped.routing_cleanup_error?.code, 'ROUTING_RESTORE_FAILED');
+  assert.match(stopped.routing_cleanup_error.message, /networksetup/);
+  assert.ok(stopped.warnings?.some(w => /routing restore failed/i.test(w)), JSON.stringify(stopped.warnings));
+  assert.equal(schemaOk('stop_proxy', stopped), true);
+  assert.equal(MCP_TOOLS.find(tool => tool.name === 'stop_proxy').outputSchema
+    .safeParse(successToolResult('stop_proxy', {}, { ...stopped, routing_cleanup_error: 'bare string' }).structuredContent).success, false,
+    'the contract declares the { code, message } shape');
+  assert.deepEqual(successToolResult('stop_proxy', {}, stopped).structuredContent.warnings, stopped.warnings);
+  // The state file keeps the plain message for recovery.
+  assert.equal((await readState()).cleanup_error, stopped.routing_cleanup_error.message);
+});
