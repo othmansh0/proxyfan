@@ -53,17 +53,41 @@ export async function refreshSimulatorApplicationPath({ device, developerDir, bu
   return appPath;
 }
 
-export function simulatorProcessVerifier({ device, bundle_id, developerDir }) {
+export function launchctlHasApp(stdout, pid, bundle_id) {
+  return stdout.split('\n').some((line) => {
+    const fields = line.trim().split(/\s+/);
+    const label = fields[2]?.split('[')[0];
+    return Number(fields[0]) === pid && label === `UIKitApplication:${bundle_id}`;
+  });
+}
+
+// One `launchctl list` per Simulator (per runner) at a time. A listing that was
+// already running when a check arrived may predate that pid: it can answer
+// "yes", but a "no" needs a listing that started later, shared by such checks.
+const listingSlots = new WeakMap();
+function launchctlListing(run, key, list) {
+  let slots = listingSlots.get(run);
+  if (!slots) listingSlots.set(run, slots = new Map());
+  const running = slots.get(key);
+  if (running) return { output: running, fresh: false };
+  const output = list();
+  slots.set(key, output);
+  const settle = () => { if (slots.get(key) === output) slots.delete(key); };
+  output.then(settle, settle);
+  return { output, fresh: true };
+}
+
+export function simulatorProcessVerifier({ device, bundle_id, developerDir }, { execute: run = execute } = {}) {
+  const list = () => run('/usr/bin/xcrun', ['simctl', 'spawn', device.udid, 'launchctl', 'list'], {
+    // Only reinstall candidates reach this check; `simctl spawn` can take
+    // several seconds on a loaded Mac, so a short deadline dropped capture.
+    env: { ...process.env, DEVELOPER_DIR: developerDir }, timeout: 15_000, maxBuffer: 1024 * 1024,
+  }).then(({ stdout }) => stdout);
   return async (pid) => {
-    const { stdout } = await execute('/usr/bin/xcrun', ['simctl', 'spawn', device.udid, 'launchctl', 'list'], {
-      // Only reinstall candidates reach this check; `simctl spawn` can take
-      // several seconds on a loaded Mac, so a short deadline dropped capture.
-      env: { ...process.env, DEVELOPER_DIR: developerDir }, timeout: 15_000, maxBuffer: 1024 * 1024,
-    });
-    return stdout.split('\n').some((line) => {
-      const fields = line.trim().split(/\s+/);
-      const label = fields[2]?.split('[')[0];
-      return Number(fields[0]) === pid && label === `UIKitApplication:${bundle_id}`;
-    });
+    const key = `${device.udid}\0${developerDir}`;
+    const { output, fresh } = launchctlListing(run, key, list);
+    if (launchctlHasApp(await output, pid, bundle_id)) return true;
+    // Any listing running now began after `output` ended, so after this check.
+    return fresh ? false : launchctlHasApp(await launchctlListing(run, key, list).output, pid, bundle_id);
   };
 }
