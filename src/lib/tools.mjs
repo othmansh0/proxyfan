@@ -1062,9 +1062,14 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     }
     if (checks.host_ca_required && !checks.host_ca_trusted) findings.push(finding('HOST_CA_UNTRUSTED', 'The proxy CA is not trusted in the current macOS login keychain.', 'warning'));
     if (checks.app_capture_coverage_degraded) findings.push(finding('APP_ATTRIBUTION_DEGRADED',
-      'Some socket owners could not be verified and passed through without capture. Inspect attribution reasons; zero persistence drops does not establish complete app coverage.', 'warning', gateway.attribution));
-    if (appScope?.mode === 'app' && gateway?.attribution?.webkit_networking_count > 0) findings.push(finding('WEB_CONTENT_NOT_ATTRIBUTED',
-      'WebKit\'s networking process used the app gateway. Web content (Safari, web views) loads through it and app-only capture cannot attribute it, so it passed through uninspected. Use domain capture (set_proxy_routing) for web content.', 'warning', { count: gateway.attribution.webkit_networking_count }));
+      'Some socket owners could not be verified and passed through without capture. Inspect attribution reasons; zero persistence drops does not establish complete app coverage. Web content shown by an app (Safari, WKWebView) loads through WebKit\'s networking process and shows up as unattributed connections; use set_proxy_routing for web content.', 'warning', gateway.attribution));
+    // On a real Simulator WebKit's sockets usually have no visible owner, so
+    // for Safari any unattributed connection is reported as web content too.
+    const webkitCount = gateway?.attribution?.webkit_networking_count ?? 0;
+    const safariUnknown = appScope?.bundle_id === SAFARI_BUNDLE_ID ? gateway?.connections?.unknown ?? 0 : 0;
+    if (appScope?.mode === 'app' && (webkitCount > 0 || safariUnknown > 0)) findings.push(finding('WEB_CONTENT_NOT_ATTRIBUTED',
+      'Web content (Safari, web views) loads through WebKit\'s networking process, which app-only capture cannot attribute, so its connections passed through uninspected. Use domain capture (set_proxy_routing) for web content.', 'warning',
+      { count: webkitCount, ...(safariUnknown ? { unattributed_connections: safariUnknown } : {}) }));
     if (!checks.simulator_tooling_ready) findings.push(finding(certificate.xcode?.code ?? 'SIMULATOR_TOOLING_UNAVAILABLE', certificate.xcode?.recovery ?? 'Select a full Xcode installation with Command Line Tools.', 'error'));
     if (checks.simulator_tooling_ready && checks.booted_simulators === 0) findings.push(finding('NO_BOOTED_SIMULATOR', 'Boot the target Simulator, then run setup_simulator_certificate.', 'warning'));
     if (tlsFailures.length) findings.push(finding('TLS_HANDSHAKE_FAILURE', 'The client reached the proxy but TLS failed. Check CA trust first, then certificate pinning or a custom trust evaluator.', 'error', { count: tlsFailures.length }));
