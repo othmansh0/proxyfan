@@ -51,7 +51,7 @@
     "analyze:capture": "node scripts/analyze-capture.mjs",
     "benchmark:storage": "node scripts/benchmark-session-store.mjs",
     "test": "node scripts/run-tests.mjs",
-    "check": "node --check src/server.mjs && node --check src/client.mjs && node --check src/guardian.mjs && node --test --test-reporter=spec",
+    "check": "node --check src/server.mjs && node --check src/client.mjs && node --check src/guardian.mjs && node scripts/run-tests.mjs",
     "prepublishOnly": "node scripts/check-package.mjs",
     "release:check": "node scripts/release.mjs validate",
     "release:pack": "node scripts/release.mjs pack",
