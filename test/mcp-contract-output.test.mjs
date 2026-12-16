@@ -28,7 +28,7 @@ const SAMPLES = {
     lease_status: leaseStatus, lease_released: true, capture_continues: true, evidence_preserved: true },
   start_app_capture: { status: 'capturing_app', port: 8899,
     scope: { mode: 'app', bundle_id: 'com.example.demo', device_id: 'SIM-1', mac_keychain_changed: false } },
-  stop_app_capture: { status: 'app_capture_stopped', proxy_running: true, routing: {} },
+  stop_app_capture: { status: 'app_capture_stopped', proxy_running: true, proxy_stopped: false, proxy_kept_reason: null, routing: {} },
 };
 
 test('mutating tool samples, and samples with an unknown key, match their output schema', () => {
