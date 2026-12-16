@@ -58,6 +58,7 @@ Second round: first run, `status` and `uninstall`, task leases, routing restores
 - **Version mismatches explain themselves.** `/health` reports the daemon version, argument errors list the failing fields, and an unknown tool points to a bridge/daemon version mismatch. A mutation with arguments this daemon does not know is refused instead of silently dropping them, and the bridge warns once when the daemon runs another version.
 - **Agents keep their captures across Mac sleep.** After the Mac wakes or the daemon stalls, agents get a grace period to check in again before their routing claims and task leases are released.
 - **`diagnose_ios_capture` explains a leftover PAC URL.** When macOS keeps ProxyFan's PAC URL after it is switched off, an `info` finding (`PAC_URL_LEFTOVER`) says it is inactive and needs no fix.
+- Update `semver` to 7.8.6 (security advisory GHSA-rfgr-cjwv-66j6).
 
 ## 0.11.2 — 2026-12-14
 
