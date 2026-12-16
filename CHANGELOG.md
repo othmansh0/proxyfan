@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+0.11.2 was tagged but never published to npm. Its changes, listed under 0.11.2 below, ship in this release.
+
 iOS Simulator hardening: fixes from a second audit of app-only capture, certificates, routing and evidence.
 
 - **App capture ends cleanly.** When its duration runs out, Mac routing is restored, the app gateway stops, and other agents' routing claims work again. Before, the capture stayed half alive and every `set_proxy_routing` and `start_proxy` failed with `APP_CAPTURE_ACTIVE` until the whole proxy was stopped.
