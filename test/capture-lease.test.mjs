@@ -67,6 +67,43 @@ test('acquire with a live holder token is refused with CAPTURE_OWNED and changes
   assert.deepEqual(Object.values(lease.snapshot.leases).map(l => l.client_id), ['client-old-1']);
 });
 
+test('a lease orphaned by a presence sweep can still be taken back by its token', async (t) => {
+  const directory = await tempLeaseStore(t), adopted = [];
+  const lease = new CaptureLease({ directory, read: async () => null, recordEvent: async () => {},
+    registry: presence({ 'client-old-1': true, 'client-new-1': true }), onAdopted: item => adopted.push(item) });
+  const first = await lease.acquire({ task_id: 'task' }, { client_id: 'client-old-1' });
+  await lease.trackResource(first.capture_lease_id, { kind: 'rule', id: 'task-mock', revision: 'r1' });
+  lease.registry = presence({ 'client-old-1': false, 'client-new-1': true });
+  await lease.summary(); // the presence sweep orphans the lease
+  assert.equal(Object.keys(lease.snapshot.leases).length, 0);
+  assert.equal(lease.snapshot.orphaned_resources.length, 1);
+  assert.equal((await lease.summary({ client_id: 'client-old-1' })).orphaned_resources[0].last_lease_id, undefined, 'the token is never listed');
+  const result = await lease.acquire({ task_id: 'task', capture_lease_id: first.capture_lease_id }, { client_id: 'client-new-1' });
+  assert.equal(result.status, 'adopted');
+  assert.equal(result.capture_lease_id, first.capture_lease_id);
+  assert.equal(result.lease_status.owned_resource_count, 1);
+  assert.equal(lease.snapshot.orphaned_resources.length, 0);
+  assert.deepEqual(adopted, [{ lease_id: first.capture_lease_id, task_id: 'task', from_client_id: 'client-old-1', to_client_id: 'client-new-1' }]);
+  // A wrong task or a second use of the same token adopts nothing.
+  const again = await lease.acquire({ task_id: 'other', capture_lease_id: first.capture_lease_id }, { client_id: 'client-new-1' });
+  assert.equal(again.status, 'acquired');
+  assert.notEqual(again.capture_lease_id, first.capture_lease_id);
+});
+
+test('an explicitly released lease cannot be taken back by its token', async (t) => {
+  const directory = await tempLeaseStore(t), adopted = [];
+  const lease = new CaptureLease({ directory, read: async () => null, recordEvent: async () => {},
+    registry: presence({ 'client-old-1': true, 'client-new-1': true }), onAdopted: item => adopted.push(item) });
+  const first = await lease.acquire({ task_id: 'task' }, { client_id: 'client-old-1' });
+  await lease.trackResource(first.capture_lease_id, { kind: 'rule', id: 'task-mock', revision: 'r1' });
+  await lease.release({ task_id: 'task' }, { client_id: 'client-old-1' });
+  const result = await lease.acquire({ task_id: 'task', capture_lease_id: first.capture_lease_id }, { client_id: 'client-new-1' });
+  assert.equal(result.status, 'acquired');
+  assert.equal(result.lease_status.owned_resource_count, 0);
+  assert.equal(lease.snapshot.orphaned_resources.length, 1);
+  assert.deepEqual(adopted, []);
+});
+
 test('a bridge remembers one lease per task and attaches it by task_id', async () => {
   const calls = [];
   const bridge = rememberCaptureLease(async (tool, args) => {

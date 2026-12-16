@@ -29,7 +29,8 @@ export const LEASE_PROTECTED_TOOLS = new Set([
 ]);
 
 const queues = new Map();
-const emptyStore = () => ({ leases: {}, orphaned_resources: [] });
+const emptyStore = () => ({ leases: {}, orphaned_resources: [], retired_leases: {} });
+const RETIRED_LEASE_LIMIT = 64, RETIRED_LEASE_MS = 24 * 60 * 60 * 1000;
 const key = (client, task) => JSON.stringify([client, task]);
 
 export class CaptureLease {
@@ -75,18 +76,45 @@ export class CaptureLease {
     return !presence || this.registry.isAlive(lease.client_id);
   }
 
-  orphan(data, lease) {
+  // An expired lease (presence lost or TTL) stays adoptable by its token for a
+  // day; an explicit release or finish gives the lease up for good.
+  orphan(data, lease, { adoptable = false } = {}) {
     for (const resource of lease.resources ?? []) data.orphaned_resources.push({ ...resource,
       last_owner_client: lease.client_id, last_owner_task: lease.task_id,
+      ...(adoptable ? { last_lease_id: lease.lease_id } : {}),
       orphaned_at: new Date(this.clock()).toISOString() });
     delete data.leases[key(lease.client_id, lease.task_id)];
+    data.retired_leases ??= {};
+    if (adoptable) {
+      data.retired_leases[lease.lease_id] = { client_id: lease.client_id, task_id: lease.task_id,
+        created_at: lease.created_at, retired_at: new Date(this.clock()).toISOString() };
+      const ids = Object.keys(data.retired_leases);
+      for (const id of ids.slice(0, Math.max(0, ids.length - RETIRED_LEASE_LIMIT))) delete data.retired_leases[id];
+    }
+  }
+
+  // Rebuild a lease that expired while its holder was away, from its token.
+  reclaim(data, capture_lease_id, task_id, client_id, ttl_seconds) {
+    const retired = data.retired_leases?.[capture_lease_id];
+    if (!retired || retired.task_id !== task_id || this.clock() - Date.parse(retired.retired_at) > RETIRED_LEASE_MS) return null;
+    const resources = [];
+    data.orphaned_resources = data.orphaned_resources.filter(resource => {
+      if (resource.last_lease_id !== capture_lease_id) return true;
+      const { last_owner_client, last_owner_task, last_lease_id, orphaned_at, ...owned } = resource;
+      resources.push(owned);
+      return false;
+    });
+    delete data.retired_leases[capture_lease_id];
+    data.leases[key(client_id, task_id)] = { lease_id: capture_lease_id, client_id, task_id, created_at: retired.created_at,
+      ttl_seconds, expires_at: new Date(this.clock() + ttl_seconds * 1000).toISOString(), resources };
+    return retired;
   }
 
   async expire(data) {
     for (const lease of Object.values(data.leases)) {
       const lost = !this.alive(lease);
       if (lost || Date.parse(lease.expires_at) <= this.clock()) {
-        this.orphan(data, lease);
+        this.orphan(data, lease, { adoptable: true });
         if (lost) await this.recordEvent('lease_released_presence_lost', { details: { client_id: lease.client_id } });
       }
     }
@@ -123,7 +151,7 @@ export class CaptureLease {
       owned_resource_count: lease?.resources.length ?? 0,
       other_lease_count: Object.values(data.leases).filter(l => l !== lease).length,
       orphaned_resource_count: data.orphaned_resources.length,
-      orphaned_resources: data.orphaned_resources.filter(r => r.last_owner_client === client) };
+      orphaned_resources: data.orphaned_resources.filter(r => r.last_owner_client === client).map(({ last_lease_id, ...r }) => r) };
   }
 
   summary(context = {}) { return this.mutate(data => this.status(null, context, data)); }
@@ -151,7 +179,12 @@ export class CaptureLease {
     const adopt = data => {
       const held = valid && capture_lease_id && !data.leases[id] && Object.values(data.leases).find(l => l.lease_id === capture_lease_id
         && l.task_id === task_id && l.client_id !== client_id && l.client_id !== 'legacy' && Date.parse(l.expires_at) > this.clock());
-      if (!held) return;
+      if (!held) {
+        // The holder's presence already lapsed and expiry orphaned the lease: the token still proves ownership.
+        const retired = valid && capture_lease_id && !data.leases[id] && this.reclaim(data, capture_lease_id, task_id, client_id, ttl_seconds);
+        if (retired) adopted = { lease_id: capture_lease_id, task_id, from_client_id: retired.client_id, to_client_id: client_id };
+        return;
+      }
       if (this.registry?.isAlive?.(held.client_id) !== false) {
         throw leaseError('CAPTURE_OWNED', 'This task lease belongs to another live client. Wait for its presence to expire, then acquire again with the same capture_lease_id.', this.status(null, context, data));
       }
@@ -163,6 +196,7 @@ export class CaptureLease {
       if (!valid) {
         throw Object.assign(new Error('Use a task_id of 1–96 safe characters and a lease TTL of 30–3600 seconds.'), { code: 'INVALID_CAPTURE_LEASE' });
       }
+      if (adopted?.from_client_id === client_id) adopted = null; // the same client reclaiming its own expired lease
       if (adopted) await this.recordEvent('lease_adopted', { details: { from_client_id: adopted.from_client_id, to_client_id: client_id } });
       let current = data.leases[id];
       // A pre-identity bridge may resume its migrated lease with its explicit token.
