@@ -11,7 +11,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { STATE_DIR } from './config.mjs';
 import { serviceEnvironment } from './environment.mjs';
-import { readHandshake, atomicWriteFile } from './state.mjs';
+import { readHandshake, atomicWriteFile, assertRealServiceCommandAllowed, assertServiceFileAllowed } from './state.mjs';
 import { probeDaemon } from './control.mjs';
 import { stageDaemonRuntime, pruneDaemonRuntimes, publishDaemonRuntime } from './runtime-install.mjs';
 import lockfile from 'proper-lockfile';
@@ -19,6 +19,10 @@ import { activateServiceFiles } from './service-install.mjs';
 
 const execFileP = promisify(execFile);
 const LAUNCHCTL_OPTIONS = { timeout: 30_000, maxBuffer: 1024 * 1024 };
+async function realLaunchctl(args, options = LAUNCHCTL_OPTIONS) {
+  assertRealServiceCommandAllowed();
+  return execFileP('launchctl', args, options);
+}
 
 const LABEL = 'dev.proxyfan.daemon';
 const GUARDIAN_LABEL = 'dev.proxyfan.guardian';
@@ -96,7 +100,7 @@ export async function installLaunchAgent(options, dependencies = {}) {
 
 async function installLaunchAgentUnlocked({ nodeBin, serverPath, domainsFile, proxyPort, pacPort, controlPort, extraArgs = [], readinessTimeoutMs = 90000 }, {
   plistDir = PLIST_DIR, stage = stageDaemonRuntime, read = readHandshake,
-  run = (args) => execFileP('launchctl', args, LAUNCHCTL_OPTIONS),
+  run = (args) => realLaunchctl(args, LAUNCHCTL_OPTIONS),
   ready = waitForDaemonReady, publish = publishDaemonRuntime, prune = pruneDaemonRuntimes,
 } = {}) {
   const plistPath = path.join(plistDir, `${LABEL}.plist`);
@@ -171,7 +175,8 @@ export async function uninstallLaunchAgent() {
   const removed = [];
   for (const plistPath of [GUARDIAN_PLIST_PATH, PLIST_PATH, ...legacyServices().reverse().map((service) => service.plistPath)]) {
     if (!existsSync(plistPath)) continue;
-    try { await execFileP('launchctl', ['bootout', `gui/${process.getuid()}`, plistPath], LAUNCHCTL_OPTIONS); } catch { /* may not be loaded */ }
+    assertServiceFileAllowed(plistPath);
+    try { await realLaunchctl(['bootout', `gui/${process.getuid()}`, plistPath], LAUNCHCTL_OPTIONS); } catch { /* may not be loaded */ }
     try { await fs.unlink(plistPath); removed.push(plistPath); } catch { /* ignore */ }
   }
   return removed.length ? { removed: true, plistPaths: removed } : { removed: false, reason: 'not installed' };
@@ -183,7 +188,7 @@ export async function launchAgentStatus() {
   if (!active) return { installed: false };
   const { label: activeLabel, plistPath: activePath } = active;
   try {
-    const { stdout } = await execFileP('launchctl', ['print', `gui/${process.getuid()}/${activeLabel}`], LAUNCHCTL_OPTIONS);
+    const { stdout } = await realLaunchctl(['print', `gui/${process.getuid()}/${activeLabel}`], LAUNCHCTL_OPTIONS);
     return { installed: true, plistPath: activePath, label: activeLabel, legacy: activeLabel !== LABEL, launchctl_state: stdout.slice(0, 400) };
   } catch (e) {
     return { installed: true, plistPath: activePath, label: activeLabel, legacy: activeLabel !== LABEL, launchctl_state: `not loaded (${e?.message ?? e})` };
