@@ -648,6 +648,9 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       code: 'CAPTURE_ALREADY_RUNNING', details: { capture_scope: appScope, active_session_id: engine.sessionId },
       recovery: ['Reuse the running capture with get_flows/get_flow_detail.', 'Call stop_app_capture only when replacing that capture is intended.'],
     });
+    // Cancel is honoured only until the first change (session or routing);
+    // after that the call completes or rolls back through the catch below.
+    throwIfAborted(context.signal);
     // The installed daemon always runs the proxy. Attach the app gateway to it
     // instead of refusing; guardGlobal already ensured no other live client
     // holds routing claims.
@@ -662,6 +665,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       code: 'APP_PROXY_PORT_CONFLICT', recovery: ['Use the default app gateway port or choose a port different from the daemon proxy port.'],
     });
     const app = await appOps.resolveApplication(args);
+    throwIfAborted(context.signal);
     // A running proxy cannot switch sessions without splitting in-flight
     // flows, so a reused proxy keeps recording into its active session.
     const session = reuseEngine
@@ -854,6 +858,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       boot_shutdown: args.boot_shutdown ?? false,
       restart_apps,
       bundle_id: args.bundle_id,
+      signal: context.signal,
     });
   }
 
@@ -1107,6 +1112,7 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       simulator_watcher: simWatchStop ? 'running' : 'stopped',
       recent_simulator_events: simWatcherEvents.slice(-10),
       breakpoints: engine.breakpoints.getStatus(),
+      recent_operations: recentOperations.get(owner(context).client_id) ?? [],
       storage,
       capture_storage_policy: engine.captureBodyMode,
       persistence_queue_depth: engine.flowPersistence.size,
@@ -1816,19 +1822,19 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return { status: 'registered', rule };
   }
 
-  async function list_pending_breakpoints(args = {}) {
+  async function list_pending_breakpoints(args = {}, context = {}) {
     const includeSensitive = requireSensitiveAccess(args.include_sensitive ?? false);
-    return {
-      breakpoints: engine.breakpoints.listPending({
-        ruleId: args.rule_id,
-        direction: args.direction,
-        includeSensitive,
-      }),
-      status: engine.breakpoints.getStatus(),
-    };
+    const { scope, visible, view } = await breakpointScope(context, args.scope);
+    const all = engine.breakpoints.listPending({
+      ruleId: args.rule_id,
+      direction: args.direction,
+      includeSensitive,
+    });
+    const breakpoints = all.filter(visible).map(view);
+    return { breakpoints, status: engine.breakpoints.getStatus(), ...scopeMeta(scope, all.length - breakpoints.length) };
   }
 
-  async function get_pending_breakpoint(args = {}) {
+  async function get_pending_breakpoint(args = {}, context = {}) {
     const includeSensitive = requireSensitiveAccess(args.include_sensitive ?? false);
     const breakpoint = engine.breakpoints.getPending(args.breakpoint_id, { includeSensitive });
     if (!breakpoint) {
@@ -1837,7 +1843,8 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       error.recovery = ['Call list_pending_breakpoints to get an active breakpoint ID.'];
       throw error;
     }
-    return { breakpoint };
+    // Lookup by ID never hides another agent's pause: any agent may resolve it.
+    return { breakpoint: (await breakpointScope(context, 'all')).view(breakpoint) };
   }
 
   async function resolve_breakpoint(args = {}) {
@@ -1857,20 +1864,30 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
     return { status: 'cancelled', outcome };
   }
 
-  async function get_breakpoint_history(args = {}) {
-    return {
-      history: engine.breakpoints.getHistory({
-        limit: args.limit,
-        ruleId: args.rule_id,
-        direction: args.direction,
-        outcome: args.outcome,
-      }),
-    };
+  async function get_breakpoint_history(args = {}, context = {}) {
+    const filters = { ruleId: args.rule_id, direction: args.direction, outcome: args.outcome };
+    // Validate limit, then read the full filtered list so limit applies after scoping.
+    if (args.limit !== undefined) engine.breakpoints.getHistory({ ...filters, limit: args.limit });
+    const { scope, visible, view } = await breakpointScope(context, args.scope);
+    const all = engine.breakpoints.getHistory({ ...filters, limit: engine.breakpoints.maxHistory });
+    const history = all.filter(visible);
+    const limit = args.limit ?? 100;
+    // status is global, as in list_pending_breakpoints (and required by the output schema).
+    return { history: (limit === 0 ? [] : history.slice(-limit)).map(view), status: engine.breakpoints.getStatus(),
+      ...scopeMeta(scope, all.length - history.length) };
   }
 
   function publicRule(rule, context) {
     const mine = !!rule.owner && owned(rule.owner, context);
     return { ...rule, owner: mine ? rule.owner : rule.owner ? { mine: false } : null, mine };
+  }
+
+  // Breakpoint reads follow the flow-read default scope. Unowned (legacy or
+  // wizard) pauses are shared; a peer's client id is replaced by mine: false.
+  async function breakpointScope(context, requested) {
+    const scope = await resolveScope(context, requested);
+    const visible = entry => scope.mode === 'all' || !entry.owner || owned(entry.owner, context);
+    return { scope, visible, view: entry => publicRule(entry, context) };
   }
 
   async function assertRuleOwner(rule, args, context) {
@@ -2898,6 +2915,30 @@ export function makeTools({ engine, pacServer, mode = 'in-process', run, select,
       const result = resourceMutation.then(() => mutateResource(args, context));
       resourceMutation = result.catch(() => {});
       return result;
+    };
+  }
+  // Last results of the long serial tools, per caller, so an agent whose call
+  // timed out or was cancelled can tell "finished later" from "failed".
+  // client_id -> last 8 results, shown only to that caller (get_proxy_status).
+  const recentOperations = new Map();
+  for (const name of ['start_app_capture', 'stop_app_capture', 'setup_simulator_certificate', 'trust_ca_on_simulators',
+    'setup_xcode_preview_certificate', 'restart_sim_apps', 'set_proxy_routing', 'start_proxy', 'stop_proxy']) {
+    const fn = tools[name];
+    tools[name] = async (args = {}, context = {}) => {
+      const started_at = new Date(now()).toISOString();
+      const record = (ok, error_code, summary) => {
+        const id = owner(context).client_id;
+        const list = [...(recentOperations.get(id) ?? []), { tool: name, started_at, finished_at: new Date(now()).toISOString(),
+          ok, error_code, summary: String(summary ?? '').slice(0, 200) }].slice(-8);
+        recentOperations.delete(id);
+        recentOperations.set(id, list);
+        if (recentOperations.size > 64) recentOperations.delete(recentOperations.keys().next().value);
+      };
+      try {
+        const result = await fn(args, context);
+        record(true, null, typeof result?.status === 'string' ? result.status : 'completed');
+        return result;
+      } catch (error) { record(false, error?.code ?? 'TOOL_FAILED', error?.message ?? error); throw error; }
     };
   }
   // The daemon must still release sockets/routing on SIGTERM while a task
