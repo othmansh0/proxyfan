@@ -1,3 +1,4 @@
+import { rejectEmptyPacUrl } from './fixtures/networksetup-errors.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -21,7 +22,7 @@ test('heartbeat renews one owner without network churn; absence clears all its t
     calls++;
     if (cmd === '-getautoproxyurl') return { stdout: `URL: ${actual.url}\nEnabled: ${actual.enabled ? 'Yes' : 'No'}\n` };
     if (cmd === '-getwebproxy' || cmd === '-getsecurewebproxy') return { stdout: 'Enabled: No\n' };
-    if (cmd === '-setautoproxyurl') actual.url = value;
+    if (cmd === '-setautoproxyurl') { rejectEmptyPacUrl(cmd, value); actual.url = value; }
     if (cmd === '-setautoproxystate') actual.enabled = value === 'on';
     return { stdout: '' };
   };

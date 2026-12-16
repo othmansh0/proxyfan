@@ -2,6 +2,7 @@
 // engine options (body-capture mode, SOCKS, TLS passthrough). Real tools and
 // engine; networksetup, Simulator ops and timers are injected fakes. Runs in
 // the per-process temporary state directory node --test provides.
+import { rejectEmptyPacUrl } from './fixtures/networksetup-errors.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
@@ -23,7 +24,7 @@ function fakeNetworksetup() {
   return async (_file, [command, _service, value]) => {
     if (command === '-getautoproxyurl') return { stdout: `URL: ${actual.url}\nEnabled: ${actual.enabled ? 'Yes' : 'No'}\n` };
     if (command === '-getwebproxy' || command === '-getsecurewebproxy') return { stdout: 'Enabled: No\n' };
-    if (command === '-setautoproxyurl') actual.url = value;
+    if (command === '-setautoproxyurl') { rejectEmptyPacUrl(command, value); actual.url = value; }
     if (command === '-setautoproxystate') actual.enabled = value === 'on';
     return { stdout: '' };
   };

@@ -4,6 +4,7 @@
 // networksetup and simctl are injected fakes, HOME is a temporary directory, the
 // CA path is absent where host trust would be read, and node --test provides a
 // per-process temporary state home.
+import { rejectEmptyPacUrl } from './fixtures/networksetup-errors.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
@@ -42,7 +43,7 @@ function fakeNetwork() {
     if (cmd === '-getwebproxy' || cmd === '-getsecurewebproxy') return { stdout: 'Enabled: No\n' };
     mutations.push([cmd, value]);
     if (cmd === '-setautoproxystate' && fail.state) { fail.state = false; throw new Error('networksetup was killed'); }
-    if (cmd === '-setautoproxyurl') actual.url = value;
+    if (cmd === '-setautoproxyurl') { rejectEmptyPacUrl(cmd, value); actual.url = value; }
     if (cmd === '-setautoproxystate') actual.enabled = value === 'on';
     return { stdout: '' };
   };
@@ -71,12 +72,15 @@ test('set_proxy_routing finishes a restore that stopped between its two commands
   await tools.clear_proxy_routing({}, a).catch(() => {});
   const stuck = await readState();
   assert.equal(stuck.routing_active, true); assert.equal(stuck.routing_phase, 'restoring');
-  assert.deepEqual(net.actual, { enabled: true, url: '' }, 'the prior URL with our enabled flag');
+  // With no prior URL only the flag command runs: macOS refuses an empty URL.
+  assert.deepEqual(net.actual, { enabled: true, url: stuck.pac_url }, 'our URL with our enabled flag');
+  assert.equal(net.mutations.some(([cmd, value]) => cmd === '-setautoproxyurl' && !value), false, 'no empty URL was sent');
   const routed = await tools.set_proxy_routing({ domains: ['b.test'] }, b);
   assert.deepEqual(routed.claim.domains, ['b.test']);
   const state = await readState();
   assert.equal(state.routing_phase, 'active');
-  assert.deepEqual(state.prior_auto_proxy, { enabled: false, url: '' }, 'our leftover is not recorded as the Mac setting');
+  // The finished restore left our URL with the flag off; it is recorded as found and written back.
+  assert.deepEqual(state.prior_auto_proxy, { enabled: false, url: stuck.pac_url });
   assert.deepEqual(net.actual, { enabled: true, url: state.pac_url });
 });
 
@@ -92,7 +96,7 @@ for (const [label, leftover] of [['completed without its state write', false], [
     assert.deepEqual(routed.claim.domains, ['b.test']);
     const state = await readState();
     assert.equal(state.routing_phase, 'active');
-    assert.deepEqual(state.prior_auto_proxy, { enabled: false, url: '' });
+    assert.deepEqual(state.prior_auto_proxy, { enabled: false, url: leftover ? pac_url : '' });
     assert.equal(net.actual.enabled, true);
   });
 }

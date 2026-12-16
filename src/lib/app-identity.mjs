@@ -25,6 +25,9 @@ function reinstallCandidate(actual, selected) {
   return !device || simulatorDeviceUdid(actual) === device;
 }
 
+// WebKit's networking process inside a Simulator runtime; the Mac's own is not counted.
+const WEBKIT_NETWORKING = /(?:\.simruntime|\/CoreSimulator)\/.*\/(?:NetworkingExtension\.appex|com\.apple\.WebKit\.Networking(?:\.xpc)?)\//;
+
 export function createAppClassifier({
   appPath, resolveAppPath, verifyProcess = async () => true,
   execute = executeFile, realpath = fs.realpath, maxPending = 128,
@@ -36,6 +39,9 @@ export function createAppClassifier({
   const queue = [];
   const counts = { selected: 0, other: 0, unknown: 0 };
   const reasons = {};
+  // `other` connections from WebKit's networking process: web content (Safari,
+  // web views) that app-only capture cannot attribute.
+  let webkitNetworking = 0;
   let lastUnknownAt = null;
   let pathRefreshes = 0;
   // `simctl spawn` results, keyed by pid and executable path so a reused pid
@@ -87,7 +93,7 @@ export function createAppClassifier({
           for (const job of jobs) finish(job, 'unknown', 'socket_lookup_failed');
           continue;
         }
-        const processes = new Map();
+        const processes = new Map(), webkitPids = new Set();
         let refresh;
         const inspect = async (pid) => {
           try {
@@ -99,6 +105,7 @@ export function createAppClassifier({
             const executable = result.stdout.trim();
             if (!path.isAbsolute(executable)) return 'unknown';
             const actual = await realpath(executable);
+            if (WEBKIT_NETWORKING.test(actual)) webkitPids.add(pid);
             let selected = await realpath(selectedPath).catch(() => null);
             if (selected && path.dirname(actual) === selected) {
               // A user-installed app lives in its own Simulator's container, so
@@ -124,7 +131,10 @@ export function createAppClassifier({
           const pid = findConnectionOwner(stdout, job.socket.remotePort, port);
           if (!pid) { finish(job, 'unknown', 'socket_owner_missing'); continue; }
           if (!processes.has(pid)) processes.set(pid, inspect(pid));
-          void processes.get(pid).then((identity) => finish(job, identity, 'process_verification_failed'));
+          void processes.get(pid).then((identity) => {
+            if (identity === 'other' && webkitPids.has(pid)) webkitNetworking += 1;
+            finish(job, identity, 'process_verification_failed');
+          });
         }
       }
     }
@@ -147,7 +157,7 @@ export function createAppClassifier({
   });
   classify.status = () => ({
     pending, max_pending: maxPending, connections: { ...counts }, unknown_reasons: { ...reasons },
-    app_path_refreshes: pathRefreshes,
+    app_path_refreshes: pathRefreshes, webkit_networking_count: webkitNetworking,
     coverage: lastUnknownAt && Date.now() - lastUnknownAt < 60_000 ? 'degraded' : counts.selected ? 'observed' : 'unverified',
     last_unknown_at: lastUnknownAt ? new Date(lastUnknownAt).toISOString() : null,
   });

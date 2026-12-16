@@ -1,3 +1,4 @@
+import { rejectEmptyPacUrl } from './fixtures/networksetup-errors.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
@@ -19,7 +20,7 @@ async function fixture(t, options = {}) {
   const run = async (_file, args) => {
     calls.push(args);
     if (args[0] === '-getautoproxyurl') return { stdout: `URL: ${auto.url}\nEnabled: ${auto.enabled ? 'Yes' : 'No'}\n` };
-    if (args[0] === '-setautoproxyurl') auto.url = args[2];
+    if (args[0] === '-setautoproxyurl') { rejectEmptyPacUrl(args[0], args[2]); auto.url = args[2]; }
     if (args[0] === '-setautoproxystate') auto.enabled = args[2] === 'on';
     return { stdout: 'Enabled: No\n' };
   };

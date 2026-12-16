@@ -11,17 +11,19 @@ const { createRoutingClaimsStore } = await import('../src/lib/routing-claims.mjs
 const { createGuardian } = await import('../src/lib/guardian.mjs');
 const { startGuardian } = await import('../src/guardian.mjs');
 const { clearState, readState, patchState } = await import('../src/lib/state.mjs');
+const { rejectEmptyPacUrl } = await import('./fixtures/networksetup-errors.mjs');
 
-// A fake networksetup: never the real command. Whether macOS clears the URL on
-// `-setautoproxyurl <svc> ''` is unknown, so tests run under both answers.
-function fakeNetwork(initial = { enabled: false, url: '' }, { emptyClears = true } = {}) {
+// A fake networksetup: never the real command. Like real macOS, it refuses
+// `-setautoproxyurl <svc> ''` with exit 4 and changes nothing.
+function fakeNetwork(initial = { enabled: false, url: '' }) {
   const actual = { ...initial }, faults = {}, calls = [];
   return { actual, faults, calls, run: async (_file, [command, _service, value], options) => {
     calls.push({ command, value, options });
     if (command === '-getautoproxyurl') return { stdout: `URL: ${actual.url || '(null)'}\nEnabled: ${actual.enabled ? 'Yes' : 'No'}\n` };
     if (command === '-getwebproxy' || command === '-getsecurewebproxy') return { stdout: 'Enabled: No\n' };
     await faults[`${command} ${value}`]?.();
-    if (command === '-setautoproxyurl' && (value || emptyClears)) actual.url = value;
+    rejectEmptyPacUrl(command, value);
+    if (command === '-setautoproxyurl') actual.url = value;
     if (command === '-setautoproxystate') actual.enabled = value === 'on';
     return { stdout: '' };
   } };
@@ -126,13 +128,13 @@ test('guardian retries its PAC host on the tick after a failed bind', async t =>
 });
 
 // Item 2: an interrupted restore is finished, not reported as external.
-for (const emptyClears of [true, false]) for (const priorUrl of ['http://corp.example/proxy.pac', '']) test(`a half-finished restore is completed (prior url ${JSON.stringify(priorUrl)}, empty clears ${emptyClears})`, async t => {
+for (const priorUrl of ['http://corp.example/proxy.pac', '']) test(`a half-finished restore is completed (prior url ${JSON.stringify(priorUrl)})`, async t => {
   await clearState();
-  const net = fakeNetwork({ enabled: false, url: priorUrl }, { emptyClears });
+  const net = fakeNetwork({ enabled: false, url: priorUrl });
   const pac = new PacServer(); t.after(() => pac.stop());
   const { pacUrl } = await applyPacRouting({ domains: ['api.example.com'], pacPort: 0, proxyPort: 8080, pacServer: pac, run: net.run, select: async () => 'Wi-Fi', manageLease: false });
   assert.equal(net.actual.enabled, true);
-  const left = priorUrl || emptyClears ? priorUrl : pacUrl;
+  const left = priorUrl || pacUrl;
   net.faults['-setautoproxystate off'] = async () => { throw new Error('networksetup failed'); };
   await assert.rejects(clearPacRouting({ pacServer: pac, run: net.run }), /networksetup failed/);
   assert.deepEqual(net.actual, { enabled: true, url: left }, 'restore stopped after the URL step');
@@ -151,10 +153,10 @@ const failSecondRestoreCommand = async (net, pac) => {
   delete net.faults['-setautoproxystate off'];
   assert.equal((await readState()).routing_phase, 'restoring');
 };
-for (const emptyClears of [true, false]) test(`the next apply after a half-finished restore records the original prior (empty clears ${emptyClears})`, async t => {
+test('the next apply after a half-finished restore records the original prior', async t => {
   await clearState();
   const original = { enabled: false, url: 'http://corp.example/proxy.pac' };
-  const net = fakeNetwork(original, { emptyClears });
+  const net = fakeNetwork(original);
   const pac = new PacServer(); t.after(() => pac.stop());
   const apply = () => applyPacRouting({ domains: ['api.example.com'], pacPort: 0, proxyPort: 8080, pacServer: pac, run: net.run, select: async () => 'Wi-Fi', manageLease: false });
   await apply();
@@ -235,21 +237,22 @@ for (const spent of ['deadline', 'signal']) test(`a lease restore is not bound t
 });
 
 // W3 item 4 (A4c): a restore that finished but died before its state write.
-for (const emptyClears of [true, false]) for (const priorUrl of ['http://corp.example/proxy.pac', '']) test(`a completed restore without its state write is restored, with no commands (prior url ${JSON.stringify(priorUrl)}, empty clears ${emptyClears})`, async t => {
+for (const priorUrl of ['http://corp.example/proxy.pac', '']) test(`a completed restore without its state write is restored, with no commands (prior url ${JSON.stringify(priorUrl)})`, async t => {
   await clearState();
   const prior = { enabled: false, url: priorUrl };
-  const net = fakeNetwork(prior, { emptyClears });
+  const net = fakeNetwork(prior);
   const pac = new PacServer(); t.after(() => pac.stop());
   const { pacUrl } = await applyPacRouting({ domains: ['api.example.com'], pacPort: 0, proxyPort: 8080, pacServer: pac, run: net.run, select: async () => 'Wi-Fi', manageLease: false });
   // Both restore commands ran; the process died before routing_active: false.
   await patchState({ routing_phase: 'restoring' });
-  await net.run(null, ['-setautoproxyurl', 'Wi-Fi', priorUrl]); await net.run(null, ['-setautoproxystate', 'Wi-Fi', 'off']);
+  if (priorUrl) await net.run(null, ['-setautoproxyurl', 'Wi-Fi', priorUrl]);
+  await net.run(null, ['-setautoproxystate', 'Wi-Fi', 'off']);
   net.calls.length = 0;
   const result = await clearPacRouting({ pacServer: pac, run: net.run, verifyRestore: true });
   assert.equal(result.status, 'restored');
-  assert.equal(result.leftover_url, !priorUrl && !emptyClears ? true : undefined);
+  assert.equal(result.leftover_url, !priorUrl ? true : undefined);
   assert.deepEqual(net.calls.filter(c => c.command.startsWith('-set')), []);
-  assert.deepEqual(net.actual, { enabled: false, url: priorUrl || emptyClears ? priorUrl : pacUrl });
+  assert.deepEqual(net.actual, { enabled: false, url: priorUrl || pacUrl });
   assert.equal((await readState()).routing_active, false);
 });
 
@@ -266,26 +269,26 @@ test('a genuine external change during a restore stays changed_externally', asyn
   assert.deepEqual(net.actual, { enabled: false, url: 'http://vpn.example/proxy.pac' });
 });
 
-// W3 item 5 (A5): an empty prior URL, whatever macOS does with it.
-for (const emptyClears of [true, false]) test(`our own disabled leftover PAC URL is not recorded as the prior setting (empty clears ${emptyClears})`, async t => {
+// W3 item 5 (A5), W14: macOS refuses an empty PAC URL, so an old disabled
+// ProxyFan URL is recorded as found and written back exactly.
+test('an old disabled ProxyFan PAC URL is recorded as the prior setting and restored exactly', async t => {
   await clearState();
-  const net = fakeNetwork({ enabled: false, url: 'http://127.0.0.1:8081/proxy.pac' }, { emptyClears });
+  const original = { enabled: false, url: 'http://127.0.0.1:8081/proxy.pac' };
+  const net = fakeNetwork(original);
   const pac = new PacServer(); t.after(() => pac.stop());
-  const { pacUrl } = await applyPacRouting({ domains: ['api.example.com'], pacPort: 0, proxyPort: 8080, pacServer: pac, run: net.run, select: async () => 'Wi-Fi', manageLease: false });
-  assert.deepEqual((await readState()).prior_auto_proxy, { enabled: false, url: '' });
+  await applyPacRouting({ domains: ['api.example.com'], pacPort: 0, proxyPort: 8080, pacServer: pac, run: net.run, select: async () => 'Wi-Fi', manageLease: false });
+  assert.deepEqual((await readState()).prior_auto_proxy, original);
   net.calls.length = 0;
   const result = await clearPacRouting({ pacServer: pac, run: net.run, verifyRestore: true });
   assert.equal(result.status, 'restored');
   assert.deepEqual(net.calls.filter(c => c.command.startsWith('-set')).map(c => [c.command, c.value]),
-    [['-setautoproxyurl', ''], ['-setautoproxystate', 'off']], 'empty URL first, flag off last');
-  assert.equal(net.calls.at(-1).command, '-getautoproxyurl', 'read back after an empty-URL restore');
-  assert.equal(net.actual.enabled, false);
-  assert.equal(net.actual.url, emptyClears ? '' : pacUrl);
-  assert.equal(result.leftover_url, emptyClears ? undefined : true);
+    [['-setautoproxyurl', original.url], ['-setautoproxystate', 'off']], 'prior URL first, flag off last');
+  assert.deepEqual(net.actual, original);
+  assert.equal(result.leftover_url, undefined);
   assert.equal((await readState()).routing_active, false);
   // A foreign disabled PAC is still a prior setting to restore.
   await clearState();
-  const corp = fakeNetwork({ enabled: false, url: 'http://127.0.0.1:9000/other.pac' }, { emptyClears });
+  const corp = fakeNetwork({ enabled: false, url: 'http://127.0.0.1:9000/other.pac' });
   await applyPacRouting({ domains: ['api.example.com'], pacPort: 0, proxyPort: 8080, pacServer: pac, run: corp.run, select: async () => 'Wi-Fi', manageLease: false });
   assert.deepEqual((await readState()).prior_auto_proxy, { enabled: false, url: 'http://127.0.0.1:9000/other.pac' });
   await clearPacRouting({ pacServer: pac, run: corp.run });
@@ -293,7 +296,7 @@ for (const emptyClears of [true, false]) test(`our own disabled leftover PAC URL
 
 test('an empty-URL restore that leaves a foreign URL or an enabled flag still fails verification', async t => {
   await clearState();
-  const net = fakeNetwork({ enabled: false, url: '' }, { emptyClears: false });
+  const net = fakeNetwork({ enabled: false, url: '' });
   const pac = new PacServer(); t.after(() => pac.stop());
   await applyPacRouting({ domains: ['api.example.com'], pacPort: 0, proxyPort: 8080, pacServer: pac, run: net.run, select: async () => 'Wi-Fi', manageLease: false });
   // Something re-enables the flag after our `off`: never call that restored.
@@ -306,7 +309,7 @@ test('claims are re-armed after a restore that left our disabled PAC URL behind'
   await clearState();
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'routing-hardening-claims-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const net = fakeNetwork({ enabled: false, url: '' }, { emptyClears: false }), pac = new PacServer(); t.after(() => pac.stop());
+  const net = fakeNetwork({ enabled: false, url: '' }), pac = new PacServer(); t.after(() => pac.stop());
   const claims = createRoutingClaimsStore({ directory }), events = [];
   const record = async (event, fields) => { events.push(event); };
   const controller = createRoutingController({ claims, pacServer: pac, proxyPort: 8080, pacPort: 0, run: net.run, select: async () => 'Wi-Fi', record });
@@ -319,7 +322,8 @@ test('claims are re-armed after a restore that left our disabled PAC URL behind'
   await rearmRouting({ claims, controller, run: net.run, record, retryDelays: [] });
   assert.ok(events.includes('routing_rearmed'), JSON.stringify(events));
   assert.equal(net.actual.enabled, true);
-  assert.deepEqual((await readState()).prior_auto_proxy, { enabled: false, url: '' });
+  // The disabled leftover is recorded as found, so a restore writes it back exactly.
+  assert.deepEqual((await readState()).prior_auto_proxy, { enabled: false, url: state.pac_url });
 });
 
 test('a foreign URL after an interrupted restore, or a user change while active, is left alone', async t => {
@@ -363,7 +367,8 @@ test('rollback after a spent deadline still restores the prior PAC', async t => 
   net.faults['-setautoproxystate on'] = () => new Promise(r => setTimeout(r, 400));
   await assert.rejects(applyPacRouting({ domains: ['api.example.com'], pacPort: 0, proxyPort: 8080, pacServer: pac, run: net.run,
     select: async () => 'Wi-Fi', manageLease: false, deadline: performance.now() + 300 }), { code: 'ROUTING_COMMAND_TIMEOUT' });
-  assert.deepEqual(net.actual, { enabled: false, url: '' });
+  // macOS cannot clear the URL: the flag is off and our URL is left inactive.
+  assert.deepEqual(net.actual, { enabled: false, url: (await readState()).pac_url });
   assert.equal((await readState()).routing_active, false);
 });
 

@@ -155,3 +155,22 @@ test('a reinstalled app on another Simulator is never a reinstall candidate', as
       : `/Users/x/Library/Developer/CoreSimulator/Devices/${other}/data/Containers/Bundle/Application/C/Selected.app/Selected` }) });
   assert.equal(await classify({ remoteAddress: '127.0.0.1', remotePort: 50000, localPort: 8083 }), 'other');
 });
+
+test('connections from WebKit\'s networking process are counted, and still classified as other', async () => {
+  const runtime = '/Library/Developer/CoreSimulator/Volumes/iOS_23A343/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 26.0.simruntime/Contents/Resources/RuntimeRoot';
+  const executables = {
+    200: `${runtime}/System/Library/ExtensionKit/Extensions/NetworkingExtension.appex/NetworkingExtension`,
+    201: `${runtime}/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.Networking.xpc/com.apple.WebKit.Networking`,
+    202: `${runtime}/usr/libexec/nsurlsessiond`,
+    203: '/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking',
+  };
+  const classify = createAppClassifier({ appPath: container('A'), realpath: async (value) => value,
+    verifyProcess: async () => assert.fail('simctl spawn must not run for WebKit'),
+    execute: async (file, args) => ({ stdout: file === '/usr/sbin/lsof'
+      ? 'p200\nn127.0.0.1:50000->127.0.0.1:8083\np201\nn127.0.0.1:50001->127.0.0.1:8083\np202\nn127.0.0.1:50002->127.0.0.1:8083\np203\nn127.0.0.1:50003->127.0.0.1:8083\n'
+      : executables[args[1]] }) });
+  const results = await Promise.all([50000, 50001, 50002, 50003, 50000].map(remotePort => classify({ remoteAddress: '127.0.0.1', remotePort, localPort: 8083 })));
+  assert.deepEqual(results, ['other', 'other', 'other', 'other', 'other']);
+  assert.equal(classify.status().webkit_networking_count, 3, 'the Mac\'s own WebKit process is not counted');
+  assert.equal(classify.status().connections.other, 5);
+});
