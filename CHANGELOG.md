@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.11.3 — 2026-12-16
+
 0.11.2 was tagged but never published to npm. Its changes, listed under 0.11.2 below, ship in this release.
 
 iOS Simulator hardening: fixes from a second audit of app-only capture, certificates, routing and evidence.
